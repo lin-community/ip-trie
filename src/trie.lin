@@ -1,0 +1,341 @@
+//! Dual-stack CIDR longest-prefix-match binary trie backed by flat index-based arenas.
+//!
+//! Lookup paths (`Lookup`, `LookupLongest`, `Contains`) perform zero heap allocations:
+//! nodes are indexed by `I32` inside `List[TrieNode[V]]`, and matched prefixes are
+//! reconstructed on the stack by masking the query address to `bestDepth`.
+
+const NO_NODE: I32 = -1i32
+
+struct TrieNode[V] {
+	left: I32
+	right: I32
+	value: ?V
+	depth: U8
+}
+
+/// Result returned by `IpTrie.LookupLongest`, pairing the matched prefix and its value.
+pub struct IpMatch[V] {
+	pub prefix: IpPrefix
+	pub value: V
+}
+
+/// Dual-stack IPv4/IPv6 CIDR longest-prefix-match trie backed by flat arenas.
+pub struct IpTrie[V] {
+	v4Nodes: List[TrieNode[V]]
+	v4Free: List[I32]
+	v6Nodes: List[TrieNode[V]]
+	v6Free: List[I32]
+	len: I64
+}
+
+fun EmptyNode[V](depth: U8) -> TrieNode[V] {
+	TrieNode[V]{
+		left: NO_NODE
+		right: NO_NODE
+		value: .None
+		depth: depth
+	}
+}
+
+fun AllocNode[V](var nodes: List[TrieNode[V]], var free: List[I32], depth: U8) -> I32 {
+	if free.Len() > 0 {
+		let idx = free[free.Len() - 1]
+		_ = free.Pop()
+		nodes[idx as I64] = EmptyNode[V](depth)
+		return idx
+	}
+	let idx = nodes.Len() as I32
+	nodes.Push(EmptyNode[V](depth))
+	idx
+}
+
+fun NodeChild[V](node: TrieNode[V], bit: U8) -> I32 {
+	if bit == 0u8 { node.left } else { node.right }
+}
+
+fun SetNodeChild[V](var nodes: List[TrieNode[V]], idx: I64, bit: U8, child: I32) {
+	if bit == 0u8 {
+		nodes[idx].left = child
+	} else {
+		nodes[idx].right = child
+	}
+}
+
+fun PruneBranch[V](
+	var nodes: List[TrieNode[V]],
+	var free: List[I32],
+	path: Array[I32, 129],
+	bits: Array[U8, 128],
+	depth: I64
+) {
+	var d = depth
+	for d > 0 {
+		let nodeIdx = path[d] as I64
+		let node = nodes[nodeIdx]
+		if node.left != NO_NODE || node.right != NO_NODE {
+			break
+		}
+		if let .Some(_) = node.value {
+			break
+		}
+		let parentIdx = path[d - 1] as I64
+		SetNodeChild[V](var nodes, parentIdx, bits[d - 1], NO_NODE)
+		free.Push(path[d])
+		d -= 1
+	}
+}
+
+def[V] IpTrie[V] {
+	/// Creates an empty dual-stack `IpTrie`.
+	pub fun New() -> IpTrie[V] {
+		let v4: List[TrieNode[V]] = [EmptyNode[V](0u8)]
+		let v6: List[TrieNode[V]] = [EmptyNode[V](0u8)]
+		let f4: List[I32] = []
+		let f6: List[I32] = []
+		IpTrie[V]{
+			v4Nodes: v4
+			v4Free: f4
+			v6Nodes: v6
+			v6Free: f6
+			len: 0
+		}
+	}
+
+	/// Inserts or overwrites `val` for `prefix`. Host bits are masked and
+	/// IPv4-mapped IPv6 prefixes (`::ffff:a.b.c.d/96..=128`) are normalized to IPv4.
+	pub fun Insert(var self, prefix: IpPrefix, val: V) {
+		let norm = prefix.Normalize()
+		let plen = norm.len as I64
+		match norm.addr {
+			.V4(v4) => {
+				var cur: I64 = 0
+				var d: I64 = 0
+				for d < plen {
+					let bit = v4.BitAt(d)
+					var next = NodeChild[V](self.v4Nodes[cur], bit)
+					if next == NO_NODE {
+						next = AllocNode[V](var self.v4Nodes, var self.v4Free, (d + 1) as U8)
+						SetNodeChild[V](var self.v4Nodes, cur, bit, next)
+					}
+					cur = next as I64
+					d += 1
+				}
+				if let .None = self.v4Nodes[cur].value {
+					self.len += 1
+				}
+				self.v4Nodes[cur].value = .Some(val)
+			}
+			.V6(v6) => {
+				var cur: I64 = 0
+				var d: I64 = 0
+				for d < plen {
+					let bit = v6.BitAt(d)
+					var next = NodeChild[V](self.v6Nodes[cur], bit)
+					if next == NO_NODE {
+						next = AllocNode[V](var self.v6Nodes, var self.v6Free, (d + 1) as U8)
+						SetNodeChild[V](var self.v6Nodes, cur, bit, next)
+					}
+					cur = next as I64
+					d += 1
+				}
+				if let .None = self.v6Nodes[cur].value {
+					self.len += 1
+				}
+				self.v6Nodes[cur].value = .Some(val)
+			}
+		}
+	}
+
+	/// Removes the exact entry for `prefix`, returning its previous value if present.
+	pub fun Remove(var self, prefix: IpPrefix) -> ?V {
+		let norm = prefix.Normalize()
+		let plen = norm.len as I64
+		var path = Array[I32, 129].Zero()
+		var bits = Array[U8, 128].Zero()
+		path[0] = 0i32
+		match norm.addr {
+			.V4(v4) => {
+				var cur: I64 = 0
+				var d: I64 = 0
+				for d < plen {
+					let bit = v4.BitAt(d)
+					let next = NodeChild[V](self.v4Nodes[cur], bit)
+					if next == NO_NODE {
+						return .None
+					}
+					bits[d] = bit
+					path[d + 1] = next
+					cur = next as I64
+					d += 1
+				}
+				let old = self.v4Nodes[cur].value
+				match old {
+					.Some(v) => {
+						self.v4Nodes[cur].value = .None
+						self.len -= 1
+						PruneBranch[V](var self.v4Nodes, var self.v4Free, path, bits, plen)
+						.Some(v)
+					}
+					.None => .None
+				}
+			}
+			.V6(v6) => {
+				var cur: I64 = 0
+				var d: I64 = 0
+				for d < plen {
+					let bit = v6.BitAt(d)
+					let next = NodeChild[V](self.v6Nodes[cur], bit)
+					if next == NO_NODE {
+						return .None
+					}
+					bits[d] = bit
+					path[d + 1] = next
+					cur = next as I64
+					d += 1
+				}
+				let old = self.v6Nodes[cur].value
+				match old {
+					.Some(v) => {
+						self.v6Nodes[cur].value = .None
+						self.len -= 1
+						PruneBranch[V](var self.v6Nodes, var self.v6Free, path, bits, plen)
+						.Some(v)
+					}
+					.None => .None
+				}
+			}
+		}
+	}
+
+	/// Looks up the value for the longest matching prefix containing `ip`.
+	/// Performs zero heap allocations.
+	pub fun Lookup(self, ip: IpAddr) -> ?V {
+		match ip.Normalize() {
+			.V4(v4) => {
+				var best: ?V = .None
+				var cur: I64 = 0
+				var d: I64 = 0
+				for true {
+					let node = self.v4Nodes[cur]
+					if let .Some(v) = node.value {
+						best = .Some(v)
+					}
+					if d >= 32 {
+						break
+					}
+					let next = NodeChild[V](node, v4.BitAt(d))
+					if next == NO_NODE {
+						break
+					}
+					cur = next as I64
+					d += 1
+				}
+				best
+			}
+			.V6(v6) => {
+				var best: ?V = .None
+				var cur: I64 = 0
+				var d: I64 = 0
+				for true {
+					let node = self.v6Nodes[cur]
+					if let .Some(v) = node.value {
+						best = .Some(v)
+					}
+					if d >= 128 {
+						break
+					}
+					let next = NodeChild[V](node, v6.BitAt(d))
+					if next == NO_NODE {
+						break
+					}
+					cur = next as I64
+					d += 1
+				}
+				best
+			}
+		}
+	}
+
+	/// Looks up both the longest matching `IpPrefix` and its value for `ip`.
+	/// Performs zero heap allocations.
+	pub fun LookupLongest(self, ip: IpAddr) -> ?IpMatch[V] {
+		match ip.Normalize() {
+			.V4(v4) => {
+				var best: ?V = .None
+				var bestDepth: U8 = 0u8
+				var cur: I64 = 0
+				var d: I64 = 0
+				for true {
+					let node = self.v4Nodes[cur]
+					if let .Some(v) = node.value {
+						best = .Some(v)
+						bestDepth = node.depth
+					}
+					if d >= 32 {
+						break
+					}
+					let next = NodeChild[V](node, v4.BitAt(d))
+					if next == NO_NODE {
+						break
+					}
+					cur = next as I64
+					d += 1
+				}
+				match best {
+					.Some(v) => .Some(IpMatch[V]{
+						prefix: IpPrefix{ addr: IpAddr.V4(MaskIpv4(v4, bestDepth)); len: bestDepth }
+						value: v
+					})
+					.None => .None
+				}
+			}
+			.V6(v6) => {
+				var best: ?V = .None
+				var bestDepth: U8 = 0u8
+				var cur: I64 = 0
+				var d: I64 = 0
+				for true {
+					let node = self.v6Nodes[cur]
+					if let .Some(v) = node.value {
+						best = .Some(v)
+						bestDepth = node.depth
+					}
+					if d >= 128 {
+						break
+					}
+					let next = NodeChild[V](node, v6.BitAt(d))
+					if next == NO_NODE {
+						break
+					}
+					cur = next as I64
+					d += 1
+				}
+				match best {
+					.Some(v) => .Some(IpMatch[V]{
+						prefix: IpPrefix{ addr: IpAddr.V6(MaskIpv6(v6, bestDepth)); len: bestDepth }
+						value: v
+					})
+					.None => .None
+				}
+			}
+		}
+	}
+
+	/// Returns `true` if any stored prefix matches `ip`.
+	pub fun Contains(self, ip: IpAddr) -> Bool {
+		match self.Lookup(ip) {
+			.Some(_) => true
+			.None => false
+		}
+	}
+
+	/// Returns the number of stored prefixes across both IPv4 and IPv6 tries.
+	pub fun Len(self) -> I64 {
+		self.len
+	}
+
+	/// Returns `true` if the trie stores no prefixes.
+	pub fun IsEmpty(self) -> Bool {
+		self.len == 0
+	}
+}

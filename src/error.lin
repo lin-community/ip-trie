@@ -1,0 +1,69 @@
+//! Structured error types for `ip-trie`.
+
+/// Machine-readable error category returned by address and CIDR parsers.
+pub enum IpTrieErrorKind {
+	InvalidIpv4
+	InvalidIpv6
+	InvalidIp
+	InvalidCidr
+	InvalidPrefixLen
+}
+
+def IpTrieErrorKind: Eq, ToString {
+	pub fun Eq(self, other: IpTrieErrorKind) -> Bool {
+		match self {
+			.InvalidIpv4 => match other {
+				.InvalidIpv4 => true
+				_ => false
+			}
+			.InvalidIpv6 => match other {
+				.InvalidIpv6 => true
+				_ => false
+			}
+			.InvalidIp => match other {
+				.InvalidIp => true
+				_ => false
+			}
+			.InvalidCidr => match other {
+				.InvalidCidr => true
+				_ => false
+			}
+			.InvalidPrefixLen => match other {
+				.InvalidPrefixLen => true
+				_ => false
+			}
+		}
+	}
+
+	pub fun ToString(self) -> String {
+		match self {
+			.InvalidIpv4 => "invalid_ipv4"
+			.InvalidIpv6 => "invalid_ipv6"
+			.InvalidIp => "invalid_ip"
+			.InvalidCidr => "invalid_cidr"
+			.InvalidPrefixLen => "invalid_prefix_len"
+		}
+	}
+}
+
+/// Structured error returned when parsing IP addresses or CIDR prefixes fails.
+pub struct IpTrieError {
+	pub kind: IpTrieErrorKind
+	pub message: String
+}
+
+def IpTrieError {
+	pub fun New(kind: IpTrieErrorKind, message: String) -> IpTrieError {
+		IpTrieError{ kind: kind; message: message }
+	}
+}
+
+def IpTrieError: Eq, ToString {
+	pub fun Eq(self, other: IpTrieError) -> Bool {
+		self.kind == other.kind && self.message == other.message
+	}
+
+	pub fun ToString(self) -> String {
+		self.kind.ToString() + ": " + self.message
+	}
+}

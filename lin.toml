@@ -1,0 +1,10 @@
+[package]
+name = "ip-trie"
+version = "0.1.0"
+lin = ">=0.21.3"
+entry = "src"
+description = "Pure-Lin dual-stack IPv4/IPv6 CIDR longest-prefix-match trie backed by a flat arena."
+description_zh = "基于扁平 Arena 的纯 Lin 双栈 IPv4/IPv6 CIDR 最长前缀匹配树。"
+license = "Apache-2.0"
+
+[dependencies]

@@ -1,0 +1,192 @@
+//! CIDR prefix parsing, host-bit masking, and IPv4-mapped normalization.
+
+/// A normalized CIDR network prefix whose host bits are always cleared to zero.
+pub struct IpPrefix {
+	pub addr: IpAddr
+	pub len: U8
+}
+
+/// Clears all host bits beyond `prefixLen` (`0..=32`) in an IPv4 address.
+pub fun MaskIpv4(addr: Ipv4Addr, prefixLen: U8) -> Ipv4Addr {
+	let bits = prefixLen as I64
+	if bits <= 0 {
+		return Ipv4Addr.New(0u8, 0u8, 0u8, 0u8)
+	}
+	if bits >= 32 {
+		return addr
+	}
+	let mask = 0xFFFFFFFFu32 << ((32 - bits) as U32)
+	Ipv4Addr.FromU32(addr.ToU32() & mask)
+}
+
+/// Clears all host bits beyond `prefixLen` (`0..=128`) in an IPv6 address.
+pub fun MaskIpv6(addr: Ipv6Addr, prefixLen: U8) -> Ipv6Addr {
+	let bits = prefixLen as I64
+	if bits <= 0 {
+		return Ipv6Addr{ octets: Array[U8, 16].Zero() }
+	}
+	if bits >= 128 {
+		return addr
+	}
+	var out = addr.octets
+	let fullBytes = bits >> 3
+	let remBits = bits & 7
+	var idx = fullBytes
+	if remBits > 0 {
+		let mask = (0xFFu32 << ((8 - remBits) as U32)) & 0xFFu32
+		out[idx] = out[idx] & (mask as U8)
+		idx += 1
+	}
+	for idx < 16 {
+		out[idx] = 0u8
+		idx += 1
+	}
+	Ipv6Addr{ octets: out }
+}
+
+fun ParsePrefixLen(s: String, maxBits: I64) -> ?U8 {
+	let n = s.Len()
+	if n == 0 || n > 3 {
+		return .None
+	}
+	var val: I64 = 0
+	var i: I64 = 0
+	for i < n {
+		let b = s.ByteAt(i)
+		if b < b'0' || b > b'9' {
+			return .None
+		}
+		if i > 0 && val == 0 {
+			return .None
+		}
+		val = val * 10 + (b - b'0') as I64
+		i += 1
+	}
+	if val > maxBits {
+		return .None
+	}
+	.Some(val as U8)
+}
+
+def IpPrefix {
+	/// Constructs a host-bit-masked `IpPrefix` from an `IpAddr` and prefix length.
+	pub fun New(addr: IpAddr, prefixLen: U8) -> IpPrefix ! IpTrieError {
+		match addr {
+			.V4(v4) => IpPrefix.NewV4(v4, prefixLen)
+			.V6(v6) => IpPrefix.NewV6(v6, prefixLen)
+		}
+	}
+
+	/// Constructs a host-bit-masked IPv4 `IpPrefix` (`0..=32`).
+	pub fun NewV4(addr: Ipv4Addr, prefixLen: U8) -> IpPrefix ! IpTrieError {
+		if prefixLen as I64 > 32 {
+			return .Err(IpTrieError.New(.InvalidPrefixLen, "IPv4 prefix length out of range: " + prefixLen.ToString()))
+		}
+		.Ok(IpPrefix{ addr: IpAddr.V4(MaskIpv4(addr, prefixLen)); len: prefixLen })
+	}
+
+	/// Constructs a host-bit-masked IPv6 `IpPrefix` (`0..=128`).
+	pub fun NewV6(addr: Ipv6Addr, prefixLen: U8) -> IpPrefix ! IpTrieError {
+		if prefixLen as I64 > 128 {
+			return .Err(IpTrieError.New(.InvalidPrefixLen, "IPv6 prefix length out of range: " + prefixLen.ToString()))
+		}
+		.Ok(IpPrefix{ addr: IpAddr.V6(MaskIpv6(addr, prefixLen)); len: prefixLen })
+	}
+
+	/// Parses a CIDR string such as `"10.0.0.0/8"` or `"2001:db8::/32"`, masking host bits.
+	pub fun Parse(s: String) -> IpPrefix ! IpTrieError {
+		let n = s.Len()
+		if n == 0 {
+			return .Err(IpTrieError.New(.InvalidCidr, "empty CIDR string"))
+		}
+		var slash: I64 = -1
+		var i: I64 = 0
+		for i < n {
+			if s.ByteAt(i) == b'/' {
+				if slash >= 0 {
+					return .Err(IpTrieError.New(.InvalidCidr, "multiple '/' in CIDR: " + s))
+				}
+				slash = i
+			}
+			i += 1
+		}
+		if slash <= 0 || slash + 1 >= n {
+			return .Err(IpTrieError.New(.InvalidCidr, "invalid CIDR format: " + s))
+		}
+		let ipPart = s.Slice(0, slash)
+		let lenPart = s.Slice(slash + 1, n)
+		let addr = try IpAddr.Parse(ipPart)
+		match addr {
+			.V4(v4) => {
+				match ParsePrefixLen(lenPart, 32) {
+					.Some(plen) => .Ok(IpPrefix{ addr: IpAddr.V4(MaskIpv4(v4, plen)); len: plen })
+					.None => return .Err(IpTrieError.New(.InvalidPrefixLen, "invalid IPv4 prefix length: " + lenPart))
+				}
+			}
+			.V6(v6) => {
+				match ParsePrefixLen(lenPart, 128) {
+					.Some(plen) => .Ok(IpPrefix{ addr: IpAddr.V6(MaskIpv6(v6, plen)); len: plen })
+					.None => return .Err(IpTrieError.New(.InvalidPrefixLen, "invalid IPv6 prefix length: " + lenPart))
+				}
+			}
+		}
+	}
+
+	pub fun Network(self) -> IpAddr {
+		self.addr
+	}
+
+	pub fun PrefixLen(self) -> U8 {
+		self.len
+	}
+
+	pub fun IsV4(self) -> Bool {
+		self.addr.IsV4()
+	}
+
+	pub fun IsV6(self) -> Bool {
+		self.addr.IsV6()
+	}
+
+	/// Normalizes IPv4-mapped IPv6 prefixes with length `>= 96` (`::ffff:a.b.c.d/96..=128`)
+	/// to their canonical IPv4 prefix (`a.b.c.d/0..=32`).
+	pub fun Normalize(self) -> IpPrefix {
+		match self.addr {
+			.V4(v4) => IpPrefix{ addr: IpAddr.V4(v4); len: self.len }
+			.V6(v6) => {
+				if v6.IsIpv4Mapped() && self.len as I64 >= 96 {
+					let v4 = Ipv4Addr.New(v6.octets[12], v6.octets[13], v6.octets[14], v6.octets[15])
+					let v4Len = (self.len as I64 - 96) as U8
+					return IpPrefix{ addr: IpAddr.V4(MaskIpv4(v4, v4Len)); len: v4Len }
+				}
+				IpPrefix{ addr: IpAddr.V6(v6); len: self.len }
+			}
+		}
+	}
+
+	/// Returns `true` if `ip` falls within this prefix (normalizing IPv4-mapped IPv6 consistently).
+	pub fun Contains(self, ip: IpAddr) -> Bool {
+		let p = self.Normalize()
+		let target = ip.Normalize()
+		match p.addr {
+			.V4(net) => match target {
+				.V4(addr) => MaskIpv4(addr, p.len) == net
+				.V6(_) => false
+			}
+			.V6(net) => match target {
+				.V4(_) => false
+				.V6(addr) => MaskIpv6(addr, p.len) == net
+			}
+		}
+	}
+}
+
+def IpPrefix: Eq, ToString {
+	pub fun Eq(self, other: IpPrefix) -> Bool {
+		self.len == other.len && self.addr == other.addr
+	}
+
+	pub fun ToString(self) -> String {
+		self.addr.ToString() + "/" + self.len.ToString()
+	}
+}

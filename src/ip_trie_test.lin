@@ -1,0 +1,313 @@
+@file:When(BuildTarget.IS_TEST)
+
+import std.testing
+
+fun MustIp(t: ^testing.Test, s: String) -> IpAddr {
+	match IpAddr.Parse(s) {
+		.Ok(ip) => ip
+		.Err(e) => {
+			t.Fail("unexpected IP parse error for " + s + ": " + e.ToString())
+			IpAddr.FromV4(0u8, 0u8, 0u8, 0u8)
+		}
+	}
+}
+
+fun MustPrefix(t: ^testing.Test, s: String) -> IpPrefix {
+	match IpPrefix.Parse(s) {
+		.Ok(p) => p
+		.Err(e) => {
+			t.Fail("unexpected CIDR parse error for " + s + ": " + e.ToString())
+			IpPrefix{ addr: IpAddr.FromV4(0u8, 0u8, 0u8, 0u8); len: 0u8 }
+		}
+	}
+}
+
+@Test
+fun TestIpv4ParseAndFormat(t: ^testing.Test) {
+	let a = MustIp(t, "192.0.2.42")
+	t.Equal(a.IsV4(), true)
+	t.Equal(a.IsV6(), false)
+	t.Equal(a.ToString(), "192.0.2.42")
+
+	let b = MustIp(t, "0.0.0.0")
+	t.Equal(b.ToString(), "0.0.0.0")
+	let c = MustIp(t, "255.255.255.255")
+	t.Equal(c.ToString(), "255.255.255.255")
+
+	let v4 = match Ipv4Addr.Parse("127.0.0.1") {
+		.Ok(v) => v
+		.Err(_) => {
+			t.Fail("expected valid loopback IPv4")
+			Ipv4Addr.New(0u8, 0u8, 0u8, 0u8)
+		}
+	}
+	t.Equal(v4.IsLoopback(), true)
+	t.Equal(v4.ToU32(), 0x7F000001u32)
+	t.Equal(Ipv4Addr.FromU32(0x7F000001u32), v4)
+	t.Equal(v4.ToIpv6Mapped().ToString(), "::ffff:127.0.0.1")
+
+	// Reject malformed IPv4
+	t.Equal(Ipv4Addr.Parse("").IsErr(), true)
+	t.Equal(Ipv4Addr.Parse("01.2.3.4").IsErr(), true)
+	t.Equal(Ipv4Addr.Parse("256.0.0.1").IsErr(), true)
+	t.Equal(Ipv4Addr.Parse("1.2.3").IsErr(), true)
+	t.Equal(Ipv4Addr.Parse("1.2.3.4.5").IsErr(), true)
+	t.Equal(Ipv4Addr.Parse("1.2.3.a").IsErr(), true)
+}
+
+@Test
+fun TestIpv6ParseAndFormat(t: ^testing.Test) {
+	t.Equal(MustIp(t, "::").ToString(), "::")
+	t.Equal(MustIp(t, "::1").ToString(), "::1")
+	t.Equal(MustIp(t, "2001:0db8:0000:0000:0000:0000:0000:0001").ToString(), "2001:db8::1")
+	t.Equal(MustIp(t, "2001:DB8::1").ToString(), "2001:db8::1")
+	t.Equal(MustIp(t, "::ffff:192.0.2.1").ToString(), "::ffff:192.0.2.1")
+	t.Equal(MustIp(t, "::ffff:c000:0201").ToString(), "::ffff:192.0.2.1")
+
+	let mapped = MustIp(t, "::ffff:10.20.30.40")
+	t.Equal(mapped.IsIpv4Mapped(), true)
+	t.Equal(mapped.Normalize(), MustIp(t, "10.20.30.40"))
+
+	let v6 = match Ipv6Addr.Parse("::1") {
+		.Ok(v) => v
+		.Err(_) => {
+			t.Fail("expected valid loopback IPv6")
+			Ipv6Addr.FromOctets(Array[U8, 16].Zero())
+		}
+	}
+	t.Equal(v6.IsLoopback(), true)
+	t.Equal(v6.IsUnspecified(), false)
+
+	// Reject malformed IPv6
+	t.Equal(Ipv6Addr.Parse("").IsErr(), true)
+	t.Equal(Ipv6Addr.Parse("2001::db8::1").IsErr(), true)
+	t.Equal(Ipv6Addr.Parse("2001:db8:").IsErr(), true)
+	t.Equal(Ipv6Addr.Parse("2001:db8:12345::1").IsErr(), true)
+	t.Equal(Ipv6Addr.Parse("2001:db8:1.2.3.4::1").IsErr(), true)
+}
+
+@Test
+fun TestCidrParseHostMaskAndErrors(t: ^testing.Test) {
+	let p4 = MustPrefix(t, "192.168.1.123/24")
+	t.Equal(p4.ToString(), "192.168.1.0/24")
+	t.Equal(p4.Contains(MustIp(t, "192.168.1.1")), true)
+	t.Equal(p4.Contains(MustIp(t, "::ffff:192.168.1.250")), true)
+	t.Equal(p4.Contains(MustIp(t, "192.168.2.1")), false)
+
+	let p6 = MustPrefix(t, "2001:db8:abcd:1234::dead:beef/48")
+	t.Equal(p6.ToString(), "2001:db8:abcd::/48")
+	t.Equal(p6.Contains(MustIp(t, "2001:db8:abcd:ffff::1")), true)
+	t.Equal(p6.Contains(MustIp(t, "2001:db8:abce::1")), false)
+
+	let p0v4 = MustPrefix(t, "10.1.2.3/0")
+	t.Equal(p0v4.ToString(), "0.0.0.0/0")
+	let p0v6 = MustPrefix(t, "2001:db8::1/0")
+	t.Equal(p0v6.ToString(), "::/0")
+
+	let pMapped = MustPrefix(t, "::ffff:10.20.30.40/120")
+	t.Equal(pMapped.ToString(), "::ffff:10.20.30.0/120")
+	t.Equal(pMapped.Normalize().ToString(), "10.20.30.0/24")
+
+	// Invalid CIDRs
+	match IpPrefix.Parse("") {
+		.Ok(_) => t.Fail("expected error for empty CIDR")
+		.Err(e) => t.Equal(e.kind, IpTrieErrorKind.InvalidCidr)
+	}
+	match IpPrefix.Parse("10.0.0.1") {
+		.Ok(_) => t.Fail("expected error for missing slash")
+		.Err(e) => t.Equal(e.kind, IpTrieErrorKind.InvalidCidr)
+	}
+	match IpPrefix.Parse("10.0.0.0/33") {
+		.Ok(_) => t.Fail("expected error for /33 IPv4")
+		.Err(e) => t.Equal(e.kind, IpTrieErrorKind.InvalidPrefixLen)
+	}
+	match IpPrefix.Parse("2001:db8::/129") {
+		.Ok(_) => t.Fail("expected error for /129 IPv6")
+		.Err(e) => t.Equal(e.kind, IpTrieErrorKind.InvalidPrefixLen)
+	}
+	match IpPrefix.Parse("10.0.0.0/08") {
+		.Ok(_) => t.Fail("expected error for leading zero prefix len")
+		.Err(e) => t.Equal(e.kind, IpTrieErrorKind.InvalidPrefixLen)
+	}
+	match IpPrefix.Parse("10.0.0.0/8/16") {
+		.Ok(_) => t.Fail("expected error for multiple slashes")
+		.Err(e) => t.Equal(e.kind, IpTrieErrorKind.InvalidCidr)
+	}
+	match IpPrefix.Parse("not-an-ip/24") {
+		.Ok(_) => t.Fail("expected error for invalid IP in CIDR")
+		.Err(e) => t.Equal(e.kind, IpTrieErrorKind.InvalidIp)
+	}
+	match IpPrefix.Parse("10.0.0.0/") {
+		.Ok(_) => t.Fail("expected error for missing prefix len")
+		.Err(e) => t.Equal(e.kind, IpTrieErrorKind.InvalidCidr)
+	}
+}
+
+@Test
+fun TestDualStackDefaultAndHostRoutes(t: ^testing.Test) {
+	var trie = IpTrie[String].New()
+	t.Equal(trie.IsEmpty(), true)
+	t.Equal(trie.Len(), 0)
+	t.Equal(trie.Lookup(MustIp(t, "1.1.1.1")), Option[String].None)
+	t.Equal(trie.Lookup(MustIp(t, "2606:4700::1")), Option[String].None)
+
+	trie.Insert(MustPrefix(t, "0.0.0.0/0"), "default-v4")
+	trie.Insert(MustPrefix(t, "::/0"), "default-v6")
+	trie.Insert(MustPrefix(t, "1.1.1.1/32"), "host-v4")
+	trie.Insert(MustPrefix(t, "2606:4700:4700::1111/128"), "host-v6")
+	t.Equal(trie.Len(), 4)
+	t.Equal(trie.IsEmpty(), false)
+	t.Equal(trie.Lookup(MustIp(t, "8.8.8.8")), .Some("default-v4"))
+	t.Equal(trie.Lookup(MustIp(t, "1.1.1.1")), .Some("host-v4"))
+	t.Equal(trie.Lookup(MustIp(t, "2001:db8::1")), .Some("default-v6"))
+	t.Equal(trie.Lookup(MustIp(t, "2606:4700:4700::1111")), .Some("host-v6"))
+	t.Equal(trie.Contains(MustIp(t, "1.1.1.1")), true)
+	t.Equal(trie.Contains(MustIp(t, "2606:4700:4700::1111")), true)
+
+	match trie.LookupLongest(MustIp(t, "1.1.1.1")) {
+		.Some(res) => {
+			t.Equal(res.prefix.ToString(), "1.1.1.1/32")
+			t.Equal(res.value, "host-v4")
+		}
+		.None => t.Fail("expected host-v4 match")
+	}
+	match trie.LookupLongest(MustIp(t, "2001:db8::99")) {
+		.Some(res) => {
+			t.Equal(res.prefix.ToString(), "::/0")
+			t.Equal(res.value, "default-v6")
+		}
+		.None => t.Fail("expected default-v6 match")
+	}
+}
+
+@Test
+fun TestMultiLevelOverlapOverwriteAndRemovalFallback(t: ^testing.Test) {
+	var trie = IpTrie[String].New()
+	trie.Insert(MustPrefix(t, "0.0.0.0/0"), "r0")
+	trie.Insert(MustPrefix(t, "10.0.0.0/8"), "r8")
+	trie.Insert(MustPrefix(t, "10.20.0.0/16"), "r16")
+	trie.Insert(MustPrefix(t, "10.20.30.0/24"), "r24")
+	trie.Insert(MustPrefix(t, "10.20.30.40/32"), "r32")
+	t.Equal(trie.Len(), 5)
+
+	// Overwrite with unmasked host bits should update in place without growing Len.
+	trie.Insert(MustPrefix(t, "10.20.30.99/24"), "r24-new")
+	t.Equal(trie.Len(), 5)
+
+	let target = MustIp(t, "10.20.30.40")
+	t.Equal(trie.Lookup(target), .Some("r32"))
+
+	// Removing non-existent prefix is a no-op.
+	t.Equal(trie.Remove(MustPrefix(t, "10.20.30.41/32")), Option[String].None)
+	t.Equal(trie.Len(), 5)
+
+	// Step-by-step fallback from /32 -> /24 -> /16 -> /8 -> /0 -> None
+	t.Equal(trie.Remove(MustPrefix(t, "10.20.30.40/32")), .Some("r32"))
+	t.Equal(trie.Lookup(target), .Some("r24-new"))
+	t.Equal(trie.Remove(MustPrefix(t, "10.20.30.0/24")), .Some("r24-new"))
+	t.Equal(trie.Lookup(target), .Some("r16"))
+	t.Equal(trie.Remove(MustPrefix(t, "10.20.0.0/16")), .Some("r16"))
+	t.Equal(trie.Lookup(target), .Some("r8"))
+	t.Equal(trie.Remove(MustPrefix(t, "10.0.0.0/8")), .Some("r8"))
+	t.Equal(trie.Lookup(target), .Some("r0"))
+	t.Equal(trie.Remove(MustPrefix(t, "0.0.0.0/0")), .Some("r0"))
+	t.Equal(trie.Lookup(target), Option[String].None)
+	t.Equal(trie.Len(), 0)
+	t.Equal(trie.IsEmpty(), true)
+
+	// Same overlap & fallback check for IPv6
+	trie.Insert(MustPrefix(t, "::/0"), "v6-0")
+	trie.Insert(MustPrefix(t, "2001:db8::/32"), "v6-32")
+	trie.Insert(MustPrefix(t, "2001:db8:1::/48"), "v6-48")
+	trie.Insert(MustPrefix(t, "2001:db8:1:2::/64"), "v6-64")
+	trie.Insert(MustPrefix(t, "2001:db8:1:2::abcd/128"), "v6-128")
+	let target6 = MustIp(t, "2001:db8:1:2::abcd")
+	t.Equal(trie.Lookup(target6), .Some("v6-128"))
+	t.Equal(trie.Remove(MustPrefix(t, "2001:db8:1:2::abcd/128")), .Some("v6-128"))
+	t.Equal(trie.Lookup(target6), .Some("v6-64"))
+	t.Equal(trie.Remove(MustPrefix(t, "2001:db8:1:2::/64")), .Some("v6-64"))
+	t.Equal(trie.Lookup(target6), .Some("v6-48"))
+	t.Equal(trie.Remove(MustPrefix(t, "2001:db8:1::/48")), .Some("v6-48"))
+	t.Equal(trie.Lookup(target6), .Some("v6-32"))
+	t.Equal(trie.Remove(MustPrefix(t, "2001:db8::/32")), .Some("v6-32"))
+	t.Equal(trie.Lookup(target6), .Some("v6-0"))
+	t.Equal(trie.Remove(MustPrefix(t, "::/0")), .Some("v6-0"))
+	t.Equal(trie.Lookup(target6), Option[String].None)
+	t.Equal(trie.Len(), 0)
+}
+
+@Test
+fun TestIpv4MappedLookupConsistency(t: ^testing.Test) {
+	var trie = IpTrie[I64].New()
+	trie.Insert(MustPrefix(t, "::/0"), 999)
+	trie.Insert(MustPrefix(t, "10.0.0.0/8"), 10)
+	trie.Insert(MustPrefix(t, "::ffff:10.20.30.0/120"), 24)
+	t.Equal(trie.Len(), 3)
+
+	// Plain IPv4 and IPv4-mapped IPv6 must always agree.
+	t.Equal(trie.Lookup(MustIp(t, "10.20.30.5")), .Some(24))
+	t.Equal(trie.Lookup(MustIp(t, "::ffff:10.20.30.5")), .Some(24))
+	t.Equal(trie.Lookup(MustIp(t, "10.1.2.3")), .Some(10))
+	t.Equal(trie.Lookup(MustIp(t, "::ffff:10.1.2.3")), .Some(10))
+	// Unmatched IPv4-mapped IPv6 must NOT unexpectedly match ::/0.
+	t.Equal(trie.Lookup(MustIp(t, "8.8.8.8")), Option[I64].None)
+	t.Equal(trie.Lookup(MustIp(t, "::ffff:8.8.8.8")), Option[I64].None)
+
+	match trie.LookupLongest(MustIp(t, "::ffff:10.20.30.5")) {
+		.Some(res) => {
+			t.Equal(res.prefix.ToString(), "10.20.30.0/24")
+			t.Equal(res.value, 24)
+		}
+		.None => t.Fail("expected canonical IPv4 prefix match")
+	}
+
+	// Overwriting via IPv4 cancels the entry inserted via ::ffff:.../120.
+	trie.Insert(MustPrefix(t, "10.20.30.0/24"), 240)
+	t.Equal(trie.Len(), 3)
+	t.Equal(trie.Lookup(MustIp(t, "::ffff:10.20.30.5")), .Some(240))
+
+	// Removing via ::ffff:.../120 removes the canonical IPv4 entry.
+	t.Equal(trie.Remove(MustPrefix(t, "::ffff:10.20.30.0/120")), .Some(240))
+	t.Equal(trie.Len(), 2)
+	t.Equal(trie.Lookup(MustIp(t, "10.20.30.5")), .Some(10))
+}
+
+@Test
+fun TestArenaSlotReuseOnChurn(t: ^testing.Test) {
+	var trie = IpTrie[I64].New()
+	var i: I64 = 0
+	for i < 200 {
+		let p = IpPrefix{
+			addr: IpAddr.FromV4(10u8, ((i >> 8) & 0xFF) as U8, (i & 0xFF) as U8, 0u8)
+			len: 24u8
+		}
+		trie.Insert(p, i)
+		i += 1
+	}
+	t.Equal(trie.Len(), 200)
+	i = 0
+	for i < 200 {
+		let p = IpPrefix{
+			addr: IpAddr.FromV4(10u8, ((i >> 8) & 0xFF) as U8, (i & 0xFF) as U8, 0u8)
+			len: 24u8
+		}
+		t.Equal(trie.Remove(p), .Some(i))
+		i += 1
+	}
+	t.Equal(trie.Len(), 0)
+	let peakNodes = trie.v4Nodes.Len()
+
+	// Re-inserting the same count should reuse free-list slots without growing arena.
+	i = 0
+	for i < 200 {
+		let p = IpPrefix{
+			addr: IpAddr.FromV4(10u8, ((i >> 8) & 0xFF) as U8, (i & 0xFF) as U8, 0u8)
+			len: 24u8
+		}
+		trie.Insert(p, i + 1000)
+		i += 1
+	}
+	t.Equal(trie.Len(), 200)
+	t.Equal(trie.v4Nodes.Len(), peakNodes)
+	t.Equal(trie.Lookup(IpAddr.FromV4(10u8, 0u8, 42u8, 7u8)), .Some(1042))
+}
