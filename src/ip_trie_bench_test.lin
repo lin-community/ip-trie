@@ -10,7 +10,7 @@ fun BuildBenchTrie() -> IpTrie[I64] {
 			addr: IpAddr.FromV6Addr(Ipv6Addr.FromOctets(Array[U8, 16].Zero()))
 			len: 0u8
 		},
-		0
+		0,
 	)
 	var i: I64 = 0
 	for i < 1024 {
@@ -34,14 +34,14 @@ fun BuildBenchTrie() -> IpTrie[I64] {
 fun BenchLookupIpv4_1024Routes(b: ^testing.Bench) {
 	let trie = BuildBenchTrie()
 	let ip = IpAddr.FromV4(10u8, 2u8, 123u8, 45u8)
-	b.Iter(() => { b.Keep(trie.Lookup(ip)) })
+	b.Iter { => b.Keep(trie.Lookup(ip)) }
 }
 
 @Bench
 fun BenchLookupLongestIpv4_1024Routes(b: ^testing.Bench) {
 	let trie = BuildBenchTrie()
 	let ip = IpAddr.FromV4(10u8, 2u8, 123u8, 45u8)
-	b.Iter(() => { b.Keep(trie.LookupLongest(ip)) })
+	b.Iter { => b.Keep(trie.LookupLongest(ip)) }
 }
 
 @Bench
@@ -56,12 +56,12 @@ fun BenchLookupIpv6_1024Routes(b: ^testing.Bench) {
 	v6[5] = 123u8
 	v6[15] = 7u8
 	let ip = IpAddr.FromV6Addr(Ipv6Addr.FromOctets(v6))
-	b.Iter(() => { b.Keep(trie.Lookup(ip)) })
+	b.Iter { => b.Keep(trie.Lookup(ip)) }
 }
 
 @Bench
 fun BenchLookupIpv4Mapped_1024Routes(b: ^testing.Bench) {
 	let trie = BuildBenchTrie()
 	let ip = IpAddr.FromV6Addr(Ipv4Addr.New(10u8, 2u8, 123u8, 45u8).ToIpv6Mapped())
-	b.Iter(() => { b.Keep(trie.Lookup(ip)) })
+	b.Iter { => b.Keep(trie.Lookup(ip)) }
 }

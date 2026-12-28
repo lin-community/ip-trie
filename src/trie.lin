@@ -66,7 +66,7 @@ fun PruneBranch[V](
 	var free: List[I32],
 	path: Array[I32, 129],
 	bits: Array[U8, 128],
-	depth: I64
+	depth: I64,
 ) {
 	var d = depth
 	for d > 0 {
