@@ -49,6 +49,7 @@ fun AllocNode[V](var nodes: List[TrieNode[V]], var free: List[I32], depth: U8) -
 	idx
 }
 
+@NoGC
 fun NodeChild[V](node: TrieNode[V], bit: U8) -> I32 {
 	if bit == 0u8 { node.left } else { node.right }
 }
@@ -258,6 +259,7 @@ def[V] IpTrie[V] {
 
 	/// Looks up both the longest matching `IpPrefix` and its value for `ip`.
 	/// Performs zero heap allocations.
+	@NoGC
 	pub fun LookupLongest(self, ip: IpAddr) -> ?IpMatch[V] {
 		match ip.Normalize() {
 			.V4(v4) => {
@@ -330,11 +332,13 @@ def[V] IpTrie[V] {
 	}
 
 	/// Returns the number of stored prefixes across both IPv4 and IPv6 tries.
+	@NoGC
 	pub fun Len(self) -> I64 {
 		self.len
 	}
 
 	/// Returns `true` if the trie stores no prefixes.
+	@NoGC
 	pub fun IsEmpty(self) -> Bool {
 		self.len == 0
 	}

@@ -7,6 +7,7 @@ pub struct IpPrefix {
 }
 
 /// Clears all host bits beyond `prefixLen` (`0..=32`) in an IPv4 address.
+@NoGC
 pub fun MaskIpv4(addr: Ipv4Addr, prefixLen: U8) -> Ipv4Addr {
 	let bits = prefixLen as I64
 	if bits <= 0 {
@@ -20,6 +21,7 @@ pub fun MaskIpv4(addr: Ipv4Addr, prefixLen: U8) -> Ipv4Addr {
 }
 
 /// Clears all host bits beyond `prefixLen` (`0..=128`) in an IPv6 address.
+@NoGC
 pub fun MaskIpv6(addr: Ipv6Addr, prefixLen: U8) -> Ipv6Addr {
 	let bits = prefixLen as I64
 	if bits <= 0 {
@@ -44,6 +46,7 @@ pub fun MaskIpv6(addr: Ipv6Addr, prefixLen: U8) -> Ipv6Addr {
 	Ipv6Addr{ octets: out }
 }
 
+@NoGC
 fun ParsePrefixLen(s: String, maxBits: I64) -> ?U8 {
 	let n = s.Len()
 	if n == 0 || n > 3 {
@@ -132,24 +135,29 @@ def IpPrefix {
 		}
 	}
 
+	@NoGC
 	pub fun Network(self) -> IpAddr {
 		self.addr
 	}
 
+	@NoGC
 	pub fun PrefixLen(self) -> U8 {
 		self.len
 	}
 
+	@NoGC
 	pub fun IsV4(self) -> Bool {
 		self.addr.IsV4()
 	}
 
+	@NoGC
 	pub fun IsV6(self) -> Bool {
 		self.addr.IsV6()
 	}
 
 	/// Normalizes IPv4-mapped IPv6 prefixes with length `>= 96` (`::ffff:a.b.c.d/96..=128`)
 	/// to their canonical IPv4 prefix (`a.b.c.d/0..=32`).
+	@NoGC
 	pub fun Normalize(self) -> IpPrefix {
 		match self.addr {
 			.V4(v4) => IpPrefix{ addr: IpAddr.V4(v4); len: self.len }
@@ -165,6 +173,7 @@ def IpPrefix {
 	}
 
 	/// Returns `true` if `ip` falls within this prefix (normalizing IPv4-mapped IPv6 consistently).
+	@NoGC
 	pub fun Contains(self, ip: IpAddr) -> Bool {
 		let p = self.Normalize()
 		let target = ip.Normalize()
@@ -182,6 +191,7 @@ def IpPrefix {
 }
 
 def IpPrefix: Eq, ToString {
+	@NoGC
 	pub fun Eq(self, other: IpPrefix) -> Bool {
 		self.len == other.len && self.addr == other.addr
 	}
