@@ -1,17 +1,23 @@
-//! Dual-stack CIDR longest-prefix-match binary trie backed by flat index-based arenas.
+//! Dual-stack CIDR longest-prefix-match Stride-4 Tree-Bitmap trie backed by compact flat SoA arenas.
 //!
-//! Lookup paths (`Lookup`, `LookupLongest`, `Contains`) perform zero heap allocations:
-//! nodes are indexed by `I32` inside `List[TrieNode[V]]`, and matched prefixes are
-//! reconstructed on the stack by masking the query address to `bestDepth`.
+//! Lookup paths (`Lookup`, `LookupLongest`, `Contains`) perform zero heap allocations
+//! and zero struct copies: each Stride-4 node is stored as 48 `I32` words in a single
+//! contiguous `List[I32]` arena (`children[0..15]`, `prefixMask`, `childCount`, `valIdx[0..29]`),
+//! requiring at most 8 nibble hops for IPv4 and 32 for IPv6 while avoiding leaf-node allocation
+//! for `/24`, `/32`, `/48`, `/64`, and `/128` prefixes.
 
 const NO_NODE: I32 = -1i32
+const NODE_STRIDE: I64 = 48
+const OFF_MASK: I64 = 16
+const OFF_CHILDCNT: I64 = 17
+const OFF_VALS: I64 = 18
 
-struct TrieNode[V] {
-	left: I32
-	right: I32
-	value: ?V
-	depth: U8
-}
+const EMPTY_NODE_48: Slice[I32] = [
+	-1i32, -1i32, -1i32, -1i32, -1i32, -1i32, -1i32, -1i32, -1i32, -1i32, -1i32, -1i32, -1i32,
+	-1i32, -1i32, -1i32, 0i32, 0i32, -1i32, -1i32, -1i32, -1i32, -1i32, -1i32, -1i32, -1i32, -1i32,
+	-1i32, -1i32, -1i32, -1i32, -1i32, -1i32, -1i32, -1i32, -1i32, -1i32, -1i32, -1i32, -1i32,
+	-1i32, -1i32, -1i32, -1i32, -1i32, -1i32, -1i32, -1i32,
+]
 
 /// Result returned by `IpTrie.LookupLongest`, pairing the matched prefix and its value.
 pub struct IpMatch[V] {
@@ -19,86 +25,496 @@ pub struct IpMatch[V] {
 	pub value: V
 }
 
-/// Dual-stack IPv4/IPv6 CIDR longest-prefix-match trie backed by flat arenas.
-pub struct IpTrie[V] {
-	v4Nodes: List[TrieNode[V]]
+/// Cold mutation metadata kept out of the hot by-value `IpTrie` header.
+struct TrieAux {
+	v6NodeCount: I32
 	v4Free: List[I32]
-	v6Nodes: List[TrieNode[V]]
 	v6Free: List[I32]
-	len: I64
+	valFree: List[I32]
 }
 
-fun EmptyNode[V](depth: U8) -> TrieNode[V] {
-	TrieNode[V]{
-		left: NO_NODE
-		right: NO_NODE
-		value: .None
-		depth: depth
-	}
+/// Dual-stack IPv4/IPv6 CIDR longest-prefix-match trie backed by flat Stride-4 arenas.
+pub struct IpTrie[V] {
+	v4Arena: List[I32] = []
+	v6Arena: List[I32] = []
+	values: List[?V] = []
+	v4Nodes: List[U32] = []
+	aux: ?^TrieAux = .None
+	v4RootVal: I32 = NO_NODE
+	v6RootVal: I32 = NO_NODE
+	len: I64 = 0
 }
 
-fun AllocNode[V](var nodes: List[TrieNode[V]], var free: List[I32], depth: U8) -> I32 {
+fun AllocV4Node(var arena: List[I32], var nodes: List[U32], var free: List[I32]) -> I32 {
 	if free.Len() > 0 {
 		let idx = free[free.Len() - 1]
 		_ = free.Pop()
-		nodes[idx as I64] = EmptyNode[V](depth)
+		let base = idx as I64 * NODE_STRIDE
+		arena[base + OFF_MASK] = 0i32
+		arena[base + OFF_CHILDCNT] = 0i32
+		nodes[idx as I64] = 0u32
 		return idx
 	}
 	let idx = nodes.Len() as I32
-	nodes.Push(EmptyNode[V](depth))
+	nodes.Push(0u32)
+	arena.AppendSlice(EMPTY_NODE_48)
 	idx
 }
 
-@NoGC
-fun NodeChild[V](node: TrieNode[V], bit: U8) -> I32 {
-	if bit == 0u8 { node.left } else { node.right }
+fun AllocV6Node(var arena: List[I32], aux: ^TrieAux) -> I32 {
+	if (*aux).v6Free.Len() > 0 {
+		let idx = (*aux).v6Free[(*aux).v6Free.Len() - 1]
+		_ = (*aux).v6Free.Pop()
+		let base = idx as I64 * NODE_STRIDE
+		arena[base + OFF_MASK] = 0i32
+		arena[base + OFF_CHILDCNT] = 0i32
+		return idx
+	}
+	let idx = (*aux).v6NodeCount
+	(*aux).v6NodeCount = idx + 1i32
+	arena.AppendSlice(EMPTY_NODE_48)
+	idx
 }
 
-fun SetNodeChild[V](var nodes: List[TrieNode[V]], idx: I64, bit: U8, child: I32) {
-	if bit == 0u8 {
-		nodes[idx].left = child
-	} else {
-		nodes[idx].right = child
+fun AllocValueSlot[V](var values: List[?V], var valFree: List[I32], val: V) -> I32 {
+	if valFree.Len() > 0 {
+		let idx = valFree[valFree.Len() - 1]
+		_ = valFree.Pop()
+		values[idx as I64] = .Some(val)
+		return idx
+	}
+	let idx = values.Len() as I32
+	values.Push(.Some(val))
+	idx
+}
+
+fun PruneArenaBranch(
+	var arena: List[I32],
+	var free: List[I32],
+	path: Array[I32, 33],
+	nibs: Array[I64, 32],
+	steps: I64,
+) {
+	var d = steps
+	for d > 0 {
+		let nodeIdx = path[d] as I64
+		let base = nodeIdx * NODE_STRIDE
+		if arena[base + OFF_MASK] != 0i32 || arena[base + OFF_CHILDCNT] != 0i32 {
+			break
+		}
+		let parentBase = path[d - 1] as I64 * NODE_STRIDE
+		arena[parentBase + nibs[d - 1]] = NO_NODE
+		arena[parentBase + OFF_CHILDCNT] = arena[parentBase + OFF_CHILDCNT] - 1i32
+		free.Push(path[d])
+		d -= 1
 	}
 }
 
-fun PruneBranch[V](
-	var nodes: List[TrieNode[V]],
-	var free: List[I32],
-	path: Array[I32, 129],
-	bits: Array[U8, 128],
-	depth: I64,
-) {
-	var d = depth
-	for d > 0 {
-		let nodeIdx = path[d] as I64
-		let node = nodes[nodeIdx]
-		if node.left != NO_NODE || node.right != NO_NODE {
-			break
+@NoGC
+fun StrideSlot(nib: I64, remBits: I64) -> I64 {
+	(1 << remBits) - 2 + (nib >> (4 - remBits))
+}
+
+@NoGC
+fun IsIpv4MappedFast(o: Array[U8, 16]) -> Bool {
+	o[10] == 0xFFu8 && o[11] == 0xFFu8 && o[0] == 0u8 && o[1] == 0u8 && o[2] == 0u8 &&
+		o[3] == 0u8 && o[4] == 0u8 && o[5] == 0u8 && o[6] == 0u8 && o[7] == 0u8 && o[8] == 0u8 &&
+		o[9] == 0u8
+}
+
+@NoGC
+fun MatchNodeVal(arena: Slice[I32], base: I64, pm: U32, nib: I64, curBest: I32) -> I32 {
+	let s4 = 14 + nib
+	if (pm & (1u32 << (s4 as U32))) != 0u32 {
+		return arena[base + OFF_VALS + s4]
+	}
+	let s3 = 6 + (nib >> 1)
+	if (pm & (1u32 << (s3 as U32))) != 0u32 {
+		return arena[base + OFF_VALS + s3]
+	}
+	let s2 = 2 + (nib >> 2)
+	if (pm & (1u32 << (s2 as U32))) != 0u32 {
+		return arena[base + OFF_VALS + s2]
+	}
+	let s1 = nib >> 3
+	if (pm & (1u32 << (s1 as U32))) != 0u32 {
+		return arena[base + OFF_VALS + s1]
+	}
+	curBest
+}
+
+@NoGC
+fun MatchNodeLongest(
+	arena: Slice[I32],
+	base: I64,
+	pm: U32,
+	nib: I64,
+	d: I64,
+	curBest: I32,
+	curDepth: U8,
+) -> struct(I32, U8) {
+	let s4 = 14 + nib
+	if (pm & (1u32 << (s4 as U32))) != 0u32 {
+		return .(arena[base + OFF_VALS + s4], (d + 4) as U8)
+	}
+	let s3 = 6 + (nib >> 1)
+	if (pm & (1u32 << (s3 as U32))) != 0u32 {
+		return .(arena[base + OFF_VALS + s3], (d + 3) as U8)
+	}
+	let s2 = 2 + (nib >> 2)
+	if (pm & (1u32 << (s2 as U32))) != 0u32 {
+		return .(arena[base + OFF_VALS + s2], (d + 2) as U8)
+	}
+	let s1 = nib >> 3
+	if (pm & (1u32 << (s1 as U32))) != 0u32 {
+		return .(arena[base + OFF_VALS + s1], (d + 1) as U8)
+	}
+	.(curBest, curDepth)
+}
+
+@NoGC
+fun LookupV4Val(o0: U8, o1: U8, o2: U8, o3: U8, rootVal: I32, arena: Slice[I32]) -> I32 {
+	var bestVal = rootVal
+	var base: I64 = 0
+
+	// Byte 0
+	let n0 = (o0 >> 4u8) as I64
+	var pm = arena[base + OFF_MASK] as U32
+	if pm != 0u32 {
+		bestVal = MatchNodeVal(arena, base, pm, n0, bestVal)
+	}
+	var next = arena[base + n0]
+	if next == NO_NODE {
+		return bestVal
+	}
+	base = next as I64 * NODE_STRIDE
+
+	let n1 = (o0 & 15u8) as I64
+	pm = arena[base + OFF_MASK] as U32
+	if pm != 0u32 {
+		bestVal = MatchNodeVal(arena, base, pm, n1, bestVal)
+	}
+	next = arena[base + n1]
+	if next == NO_NODE {
+		return bestVal
+	}
+	base = next as I64 * NODE_STRIDE
+
+	// Byte 1
+	let n2 = (o1 >> 4u8) as I64
+	pm = arena[base + OFF_MASK] as U32
+	if pm != 0u32 {
+		bestVal = MatchNodeVal(arena, base, pm, n2, bestVal)
+	}
+	next = arena[base + n2]
+	if next == NO_NODE {
+		return bestVal
+	}
+	base = next as I64 * NODE_STRIDE
+
+	let n3 = (o1 & 15u8) as I64
+	pm = arena[base + OFF_MASK] as U32
+	if pm != 0u32 {
+		bestVal = MatchNodeVal(arena, base, pm, n3, bestVal)
+	}
+	next = arena[base + n3]
+	if next == NO_NODE {
+		return bestVal
+	}
+	base = next as I64 * NODE_STRIDE
+
+	// Byte 2
+	let n4 = (o2 >> 4u8) as I64
+	pm = arena[base + OFF_MASK] as U32
+	if pm != 0u32 {
+		bestVal = MatchNodeVal(arena, base, pm, n4, bestVal)
+	}
+	next = arena[base + n4]
+	if next == NO_NODE {
+		return bestVal
+	}
+	base = next as I64 * NODE_STRIDE
+
+	let n5 = (o2 & 15u8) as I64
+	pm = arena[base + OFF_MASK] as U32
+	if pm != 0u32 {
+		bestVal = MatchNodeVal(arena, base, pm, n5, bestVal)
+	}
+	next = arena[base + n5]
+	if next == NO_NODE {
+		return bestVal
+	}
+	base = next as I64 * NODE_STRIDE
+
+	// Byte 3
+	let n6 = (o3 >> 4u8) as I64
+	pm = arena[base + OFF_MASK] as U32
+	if pm != 0u32 {
+		bestVal = MatchNodeVal(arena, base, pm, n6, bestVal)
+	}
+	next = arena[base + n6]
+	if next == NO_NODE {
+		return bestVal
+	}
+	base = next as I64 * NODE_STRIDE
+
+	let n7 = (o3 & 15u8) as I64
+	pm = arena[base + OFF_MASK] as U32
+	if pm != 0u32 {
+		bestVal = MatchNodeVal(arena, base, pm, n7, bestVal)
+	}
+	bestVal
+}
+
+@NoGC
+fun LookupV4LongestCore(o0: U8, o1: U8, o2: U8, o3: U8, rootVal: I32, arena: Slice[I32]) -> struct(I32, U8) {
+	var bestVal = rootVal
+	var bestDepth: U8 = 0u8
+	var base: I64 = 0
+
+	// Byte 0
+	let n0 = (o0 >> 4u8) as I64
+	var pm = arena[base + OFF_MASK] as U32
+	if pm != 0u32 {
+		let m = MatchNodeLongest(arena, base, pm, n0, 0, bestVal, bestDepth)
+		bestVal = m.0
+		bestDepth = m.1
+	}
+	var next = arena[base + n0]
+	if next == NO_NODE {
+		return .(bestVal, bestDepth)
+	}
+	base = next as I64 * NODE_STRIDE
+
+	let n1 = (o0 & 15u8) as I64
+	pm = arena[base + OFF_MASK] as U32
+	if pm != 0u32 {
+		let m = MatchNodeLongest(arena, base, pm, n1, 4, bestVal, bestDepth)
+		bestVal = m.0
+		bestDepth = m.1
+	}
+	next = arena[base + n1]
+	if next == NO_NODE {
+		return .(bestVal, bestDepth)
+	}
+	base = next as I64 * NODE_STRIDE
+
+	// Byte 1
+	let n2 = (o1 >> 4u8) as I64
+	pm = arena[base + OFF_MASK] as U32
+	if pm != 0u32 {
+		let m = MatchNodeLongest(arena, base, pm, n2, 8, bestVal, bestDepth)
+		bestVal = m.0
+		bestDepth = m.1
+	}
+	next = arena[base + n2]
+	if next == NO_NODE {
+		return .(bestVal, bestDepth)
+	}
+	base = next as I64 * NODE_STRIDE
+
+	let n3 = (o1 & 15u8) as I64
+	pm = arena[base + OFF_MASK] as U32
+	if pm != 0u32 {
+		let m = MatchNodeLongest(arena, base, pm, n3, 12, bestVal, bestDepth)
+		bestVal = m.0
+		bestDepth = m.1
+	}
+	next = arena[base + n3]
+	if next == NO_NODE {
+		return .(bestVal, bestDepth)
+	}
+	base = next as I64 * NODE_STRIDE
+
+	// Byte 2
+	let n4 = (o2 >> 4u8) as I64
+	pm = arena[base + OFF_MASK] as U32
+	if pm != 0u32 {
+		let m = MatchNodeLongest(arena, base, pm, n4, 16, bestVal, bestDepth)
+		bestVal = m.0
+		bestDepth = m.1
+	}
+	next = arena[base + n4]
+	if next == NO_NODE {
+		return .(bestVal, bestDepth)
+	}
+	base = next as I64 * NODE_STRIDE
+
+	let n5 = (o2 & 15u8) as I64
+	pm = arena[base + OFF_MASK] as U32
+	if pm != 0u32 {
+		let m = MatchNodeLongest(arena, base, pm, n5, 20, bestVal, bestDepth)
+		bestVal = m.0
+		bestDepth = m.1
+	}
+	next = arena[base + n5]
+	if next == NO_NODE {
+		return .(bestVal, bestDepth)
+	}
+	base = next as I64 * NODE_STRIDE
+
+	// Byte 3
+	let n6 = (o3 >> 4u8) as I64
+	pm = arena[base + OFF_MASK] as U32
+	if pm != 0u32 {
+		let m = MatchNodeLongest(arena, base, pm, n6, 24, bestVal, bestDepth)
+		bestVal = m.0
+		bestDepth = m.1
+	}
+	next = arena[base + n6]
+	if next == NO_NODE {
+		return .(bestVal, bestDepth)
+	}
+	base = next as I64 * NODE_STRIDE
+
+	let n7 = (o3 & 15u8) as I64
+	pm = arena[base + OFF_MASK] as U32
+	if pm != 0u32 {
+		let m = MatchNodeLongest(arena, base, pm, n7, 28, bestVal, bestDepth)
+		bestVal = m.0
+		bestDepth = m.1
+	}
+	.(bestVal, bestDepth)
+}
+
+@NoGC
+fun LookupV6Val(o: Array[U8, 16], rootVal: I32, arena: Slice[I32]) -> I32 {
+	var bestVal = rootVal
+	var base: I64 = 0
+	var bi: I64 = 0
+	for bi < 16 {
+		let byteVal = o[bi]
+		let hi = (byteVal >> 4u8) as I64
+		var pm = arena[base + OFF_MASK] as U32
+		if pm != 0u32 {
+			bestVal = MatchNodeVal(arena, base, pm, hi, bestVal)
 		}
-		if let .Some(_) = node.value {
-			break
+		var next = arena[base + hi]
+		if next == NO_NODE {
+			return bestVal
 		}
-		let parentIdx = path[d - 1] as I64
-		SetNodeChild[V](var nodes, parentIdx, bits[d - 1], NO_NODE)
-		free.Push(path[d])
-		d -= 1
+		base = next as I64 * NODE_STRIDE
+
+		let lo = (byteVal & 15u8) as I64
+		pm = arena[base + OFF_MASK] as U32
+		if pm != 0u32 {
+			bestVal = MatchNodeVal(arena, base, pm, lo, bestVal)
+		}
+		next = arena[base + lo]
+		if next == NO_NODE {
+			return bestVal
+		}
+		base = next as I64 * NODE_STRIDE
+		bi += 1
+	}
+	bestVal
+}
+
+@NoGC
+fun LookupV6LongestCore(o: Array[U8, 16], rootVal: I32, arena: Slice[I32]) -> struct(I32, U8) {
+	var bestVal = rootVal
+	var bestDepth: U8 = 0u8
+	var base: I64 = 0
+	var bi: I64 = 0
+	for bi < 16 {
+		let byteVal = o[bi]
+		let d0 = bi << 3
+		let hi = (byteVal >> 4u8) as I64
+		var pm = arena[base + OFF_MASK] as U32
+		if pm != 0u32 {
+			let m = MatchNodeLongest(arena, base, pm, hi, d0, bestVal, bestDepth)
+			bestVal = m.0
+			bestDepth = m.1
+		}
+		var next = arena[base + hi]
+		if next == NO_NODE {
+			return .(bestVal, bestDepth)
+		}
+		base = next as I64 * NODE_STRIDE
+
+		let lo = (byteVal & 15u8) as I64
+		pm = arena[base + OFF_MASK] as U32
+		if pm != 0u32 {
+			let m = MatchNodeLongest(arena, base, pm, lo, d0 + 4, bestVal, bestDepth)
+			bestVal = m.0
+			bestDepth = m.1
+		}
+		next = arena[base + lo]
+		if next == NO_NODE {
+			return .(bestVal, bestDepth)
+		}
+		base = next as I64 * NODE_STRIDE
+		bi += 1
+	}
+	.(bestVal, bestDepth)
+}
+
+@NoGC
+fun NibbleAtV4(o: Array[U8, 4], step: I64) -> I64 {
+	let b = o[step >> 1]
+	if (step & 1) == 0 {
+		(b >> 4u8) as I64
+	} else {
+		(b & 15u8) as I64
+	}
+}
+
+@NoGC
+fun NibbleAtV6(o: Array[U8, 16], step: I64) -> I64 {
+	let b = o[step >> 1]
+	if (step & 1) == 0 {
+		(b >> 4u8) as I64
+	} else {
+		(b & 15u8) as I64
 	}
 }
 
 def[V] IpTrie[V] {
 	/// Creates an empty dual-stack `IpTrie`.
 	pub fun New() -> IpTrie[V] {
-		let v4: List[TrieNode[V]] = [EmptyNode[V](0u8)]
-		let v6: List[TrieNode[V]] = [EmptyNode[V](0u8)]
+		let v4a = List[I32].WithCapacity(NODE_STRIDE)
+		v4a.AppendSlice(EMPTY_NODE_48)
+		let v6a = List[I32].WithCapacity(NODE_STRIDE)
+		v6a.AppendSlice(EMPTY_NODE_48)
+		let v4m: List[U32] = [0u32]
+		let vals: List[?V] = []
 		let f4: List[I32] = []
 		let f6: List[I32] = []
-		IpTrie[V]{
-			v4Nodes: v4
+		let fv: List[I32] = []
+		let aux = box TrieAux{
+			v6NodeCount: 1i32
 			v4Free: f4
-			v6Nodes: v6
 			v6Free: f6
+			valFree: fv
+		}
+		IpTrie[V]{
+			v4Arena: v4a
+			v6Arena: v6a
+			values: vals
+			v4Nodes: v4m
+			aux: .Some(aux)
+			v4RootVal: NO_NODE
+			v6RootVal: NO_NODE
 			len: 0
+		}
+	}
+
+	fun EnsureAux(var self) -> ^TrieAux {
+		match self.aux {
+			.Some(a) => a
+			.None => {
+				let f4: List[I32] = []
+				let f6: List[I32] = []
+				let fv: List[I32] = []
+				let a = box TrieAux{
+					v6NodeCount: 1i32
+					v4Free: f4
+					v6Free: f6
+					valFree: fv
+				}
+				self.aux = .Some(a)
+				a
+			}
 		}
 	}
 
@@ -110,44 +526,93 @@ def[V] IpTrie[V] {
 		if !prefix.IsValid() {
 			return
 		}
+		let aux = self.EnsureAux()
 		let norm = prefix.Normalize()
 		let plen = norm.len as I64
 		match norm.addr {
 			.V4(v4) => {
+				if plen == 0 {
+					if self.v4RootVal == NO_NODE {
+						self.v4RootVal = AllocValueSlot[V](var self.values, var (*aux).valFree, val)
+						self.len += 1
+					} else {
+						self.values[self.v4RootVal as I64] = .Some(val)
+					}
+					return
+				}
+				let o = v4.octets
+				let steps = (plen - 1) >> 2
 				var cur: I64 = 0
-				var d: I64 = 0
-				for d < plen {
-					let bit = v4.BitAt(d)
-					var next = NodeChild[V](self.v4Nodes[cur], bit)
+				var step: I64 = 0
+				for step < steps {
+					let nib = NibbleAtV4(o, step)
+					let base = cur * NODE_STRIDE
+					var next = self.v4Arena[base + nib]
 					if next == NO_NODE {
-						next = AllocNode[V](var self.v4Nodes, var self.v4Free, (d + 1) as U8)
-						SetNodeChild[V](var self.v4Nodes, cur, bit, next)
+						next = AllocV4Node(var self.v4Arena, var self.v4Nodes, var (*aux).v4Free)
+						self.v4Arena[base + nib] = next
+						self.v4Arena[base + OFF_CHILDCNT] = self.v4Arena[base + OFF_CHILDCNT] + 1i32
 					}
 					cur = next as I64
-					d += 1
+					step += 1
 				}
-				if let .None = self.v4Nodes[cur].value {
+				let finalNib = NibbleAtV4(o, steps)
+				let remBits = (plen - 1 & 3) + 1
+				let slot = StrideSlot(finalNib, remBits)
+				let bit = 1u32 << (slot as U32)
+				let base = cur * NODE_STRIDE
+				let curMask = self.v4Arena[base + OFF_MASK] as U32
+				let vPos = base + OFF_VALS + slot
+				if (curMask & bit) != 0u32 {
+					self.values[self.v4Arena[vPos] as I64] = .Some(val)
+				} else {
+					self.v4Arena[vPos] = AllocValueSlot[V](var self.values, var (*aux).valFree, val)
+					let newMask = curMask | bit
+					self.v4Arena[base + OFF_MASK] = newMask as I32
+					self.v4Nodes[cur] = newMask
 					self.len += 1
 				}
-				self.v4Nodes[cur].value = .Some(val)
 			}
 			.V6(v6) => {
+				if plen == 0 {
+					if self.v6RootVal == NO_NODE {
+						self.v6RootVal = AllocValueSlot[V](var self.values, var (*aux).valFree, val)
+						self.len += 1
+					} else {
+						self.values[self.v6RootVal as I64] = .Some(val)
+					}
+					return
+				}
+				let o = v6.octets
+				let steps = (plen - 1) >> 2
 				var cur: I64 = 0
-				var d: I64 = 0
-				for d < plen {
-					let bit = v6.BitAt(d)
-					var next = NodeChild[V](self.v6Nodes[cur], bit)
+				var step: I64 = 0
+				for step < steps {
+					let nib = NibbleAtV6(o, step)
+					let base = cur * NODE_STRIDE
+					var next = self.v6Arena[base + nib]
 					if next == NO_NODE {
-						next = AllocNode[V](var self.v6Nodes, var self.v6Free, (d + 1) as U8)
-						SetNodeChild[V](var self.v6Nodes, cur, bit, next)
+						next = AllocV6Node(var self.v6Arena, aux)
+						self.v6Arena[base + nib] = next
+						self.v6Arena[base + OFF_CHILDCNT] = self.v6Arena[base + OFF_CHILDCNT] + 1i32
 					}
 					cur = next as I64
-					d += 1
+					step += 1
 				}
-				if let .None = self.v6Nodes[cur].value {
+				let finalNib = NibbleAtV6(o, steps)
+				let remBits = (plen - 1 & 3) + 1
+				let slot = StrideSlot(finalNib, remBits)
+				let bit = 1u32 << (slot as U32)
+				let base = cur * NODE_STRIDE
+				let curMask = self.v6Arena[base + OFF_MASK] as U32
+				let vPos = base + OFF_VALS + slot
+				if (curMask & bit) != 0u32 {
+					self.values[self.v6Arena[vPos] as I64] = .Some(val)
+				} else {
+					self.v6Arena[vPos] = AllocValueSlot[V](var self.values, var (*aux).valFree, val)
+					self.v6Arena[base + OFF_MASK] = (curMask | bit) as I32
 					self.len += 1
 				}
-				self.v6Nodes[cur].value = .Some(val)
 			}
 		}
 	}
@@ -166,61 +631,110 @@ def[V] IpTrie[V] {
 		if !prefix.IsValid() {
 			return .None
 		}
+		let aux = self.EnsureAux()
 		let norm = prefix.Normalize()
 		let plen = norm.len as I64
-		var path = Array[I32, 129].Zero()
-		var bits = Array[U8, 128].Zero()
+		var path = Array[I32, 33].Zero()
+		var nibs = Array[I64, 32].Zero()
 		path[0] = 0i32
 		match norm.addr {
 			.V4(v4) => {
+				if plen == 0 {
+					let rv = self.v4RootVal
+					if rv == NO_NODE {
+						return .None
+					}
+					let old = self.values[rv as I64]
+					self.values[rv as I64] = .None
+					(*aux).valFree.Push(rv)
+					self.v4RootVal = NO_NODE
+					self.len -= 1
+					return old
+				}
+				let o = v4.octets
+				let steps = (plen - 1) >> 2
 				var cur: I64 = 0
-				var d: I64 = 0
-				for d < plen {
-					let bit = v4.BitAt(d)
-					let next = NodeChild[V](self.v4Nodes[cur], bit)
+				var step: I64 = 0
+				for step < steps {
+					let nib = NibbleAtV4(o, step)
+					let next = self.v4Arena[cur * NODE_STRIDE + nib]
 					if next == NO_NODE {
 						return .None
 					}
-					bits[d] = bit
-					path[d + 1] = next
+					nibs[step] = nib
+					path[step + 1] = next
 					cur = next as I64
-					d += 1
+					step += 1
 				}
-				let old = self.v4Nodes[cur].value
-				match old {
-					.Some(v) => {
-						self.v4Nodes[cur].value = .None
-						self.len -= 1
-						PruneBranch[V](var self.v4Nodes, var self.v4Free, path, bits, plen)
-						.Some(v)
-					}
-					.None => .None
+				let finalNib = NibbleAtV4(o, steps)
+				let remBits = (plen - 1 & 3) + 1
+				let slot = StrideSlot(finalNib, remBits)
+				let bit = 1u32 << (slot as U32)
+				let base = cur * NODE_STRIDE
+				let curMask = self.v4Arena[base + OFF_MASK] as U32
+				if (curMask & bit) == 0u32 {
+					return .None
 				}
+				let vPos = base + OFF_VALS + slot
+				let vSlot = self.v4Arena[vPos]
+				let old = self.values[vSlot as I64]
+				self.values[vSlot as I64] = .None
+				(*aux).valFree.Push(vSlot)
+				self.v4Arena[vPos] = NO_NODE
+				let newMask = curMask & ~bit
+				self.v4Arena[base + OFF_MASK] = newMask as I32
+				self.v4Nodes[cur] = newMask
+				self.len -= 1
+				PruneArenaBranch(var self.v4Arena, var (*aux).v4Free, path, nibs, steps)
+				old
 			}
 			.V6(v6) => {
+				if plen == 0 {
+					let rv = self.v6RootVal
+					if rv == NO_NODE {
+						return .None
+					}
+					let old = self.values[rv as I64]
+					self.values[rv as I64] = .None
+					(*aux).valFree.Push(rv)
+					self.v6RootVal = NO_NODE
+					self.len -= 1
+					return old
+				}
+				let o = v6.octets
+				let steps = (plen - 1) >> 2
 				var cur: I64 = 0
-				var d: I64 = 0
-				for d < plen {
-					let bit = v6.BitAt(d)
-					let next = NodeChild[V](self.v6Nodes[cur], bit)
+				var step: I64 = 0
+				for step < steps {
+					let nib = NibbleAtV6(o, step)
+					let next = self.v6Arena[cur * NODE_STRIDE + nib]
 					if next == NO_NODE {
 						return .None
 					}
-					bits[d] = bit
-					path[d + 1] = next
+					nibs[step] = nib
+					path[step + 1] = next
 					cur = next as I64
-					d += 1
+					step += 1
 				}
-				let old = self.v6Nodes[cur].value
-				match old {
-					.Some(v) => {
-						self.v6Nodes[cur].value = .None
-						self.len -= 1
-						PruneBranch[V](var self.v6Nodes, var self.v6Free, path, bits, plen)
-						.Some(v)
-					}
-					.None => .None
+				let finalNib = NibbleAtV6(o, steps)
+				let remBits = (plen - 1 & 3) + 1
+				let slot = StrideSlot(finalNib, remBits)
+				let bit = 1u32 << (slot as U32)
+				let base = cur * NODE_STRIDE
+				let curMask = self.v6Arena[base + OFF_MASK] as U32
+				if (curMask & bit) == 0u32 {
+					return .None
 				}
+				let vPos = base + OFF_VALS + slot
+				let vSlot = self.v6Arena[vPos]
+				let old = self.values[vSlot as I64]
+				self.values[vSlot as I64] = .None
+				(*aux).valFree.Push(vSlot)
+				self.v6Arena[vPos] = NO_NODE
+				self.v6Arena[base + OFF_MASK] = (curMask & ~bit) as I32
+				self.len -= 1
+				PruneArenaBranch(var self.v6Arena, var (*aux).v6Free, path, nibs, steps)
+				old
 			}
 		}
 	}
@@ -229,48 +743,29 @@ def[V] IpTrie[V] {
 	/// Performs zero heap allocations.
 	@NoGC
 	pub fun Lookup(self, ip: IpAddr) -> ?V {
-		match ip.Normalize() {
+		match ip {
 			.V4(v4) => {
-				var best: ?V = .None
-				var cur: I64 = 0
-				var d: I64 = 0
-				for true {
-					let node = self.v4Nodes[cur]
-					if let .Some(v) = node.value {
-						best = .Some(v)
-					}
-					if d >= 32 {
-						break
-					}
-					let next = NodeChild[V](node, v4.BitAt(d))
-					if next == NO_NODE {
-						break
-					}
-					cur = next as I64
-					d += 1
+				let o = v4.octets
+				let idx = LookupV4Val(o[0], o[1], o[2], o[3], self.v4RootVal, self.v4Arena.AsSlice())
+				if idx == NO_NODE {
+					return .None
 				}
-				best
+				self.values[idx as I64]
 			}
 			.V6(v6) => {
-				var best: ?V = .None
-				var cur: I64 = 0
-				var d: I64 = 0
-				for true {
-					let node = self.v6Nodes[cur]
-					if let .Some(v) = node.value {
-						best = .Some(v)
+				let o = v6.octets
+				if IsIpv4MappedFast(o) {
+					let idx = LookupV4Val(o[12], o[13], o[14], o[15], self.v4RootVal, self.v4Arena.AsSlice())
+					if idx == NO_NODE {
+						return .None
 					}
-					if d >= 128 {
-						break
-					}
-					let next = NodeChild[V](node, v6.BitAt(d))
-					if next == NO_NODE {
-						break
-					}
-					cur = next as I64
-					d += 1
+					return self.values[idx as I64]
 				}
-				best
+				let idx = LookupV6Val(o, self.v6RootVal, self.v6Arena.AsSlice())
+				if idx == NO_NODE {
+					return .None
+				}
+				self.values[idx as I64]
 			}
 		}
 	}
@@ -279,60 +774,44 @@ def[V] IpTrie[V] {
 	/// Performs zero heap allocations.
 	@NoGC
 	pub fun LookupLongest(self, ip: IpAddr) -> ?IpMatch[V] {
-		match ip.Normalize() {
+		match ip {
 			.V4(v4) => {
-				var best: ?V = .None
-				var bestDepth: U8 = 0u8
-				var cur: I64 = 0
-				var d: I64 = 0
-				for true {
-					let node = self.v4Nodes[cur]
-					if let .Some(v) = node.value {
-						best = .Some(v)
-						bestDepth = node.depth
-					}
-					if d >= 32 {
-						break
-					}
-					let next = NodeChild[V](node, v4.BitAt(d))
-					if next == NO_NODE {
-						break
-					}
-					cur = next as I64
-					d += 1
+				let o = v4.octets
+				let res = LookupV4LongestCore(o[0], o[1], o[2], o[3], self.v4RootVal, self.v4Arena.AsSlice())
+				if res.0 == NO_NODE {
+					return .None
 				}
-				match best {
+				match self.values[res.0 as I64] {
 					.Some(v) => .Some(IpMatch[V]{
-						prefix: IpPrefix{ addr: IpAddr.V4(MaskIpv4(v4, bestDepth)); len: bestDepth }
+						prefix: IpPrefix{ addr: IpAddr.V4(MaskIpv4(v4, res.1)); len: res.1 }
 						value: v
 					})
 					.None => .None
 				}
 			}
 			.V6(v6) => {
-				var best: ?V = .None
-				var bestDepth: U8 = 0u8
-				var cur: I64 = 0
-				var d: I64 = 0
-				for true {
-					let node = self.v6Nodes[cur]
-					if let .Some(v) = node.value {
-						best = .Some(v)
-						bestDepth = node.depth
+				let o = v6.octets
+				if IsIpv4MappedFast(o) {
+					let res = LookupV4LongestCore(o[12], o[13], o[14], o[15], self.v4RootVal, self.v4Arena.AsSlice())
+					if res.0 == NO_NODE {
+						return .None
 					}
-					if d >= 128 {
-						break
+					let v4 = Ipv4Addr.New(o[12], o[13], o[14], o[15])
+					return match self.values[res.0 as I64] {
+						.Some(v) => .Some(IpMatch[V]{
+							prefix: IpPrefix{ addr: IpAddr.V4(MaskIpv4(v4, res.1)); len: res.1 }
+							value: v
+						})
+						.None => .None
 					}
-					let next = NodeChild[V](node, v6.BitAt(d))
-					if next == NO_NODE {
-						break
-					}
-					cur = next as I64
-					d += 1
 				}
-				match best {
+				let res = LookupV6LongestCore(o, self.v6RootVal, self.v6Arena.AsSlice())
+				if res.0 == NO_NODE {
+					return .None
+				}
+				match self.values[res.0 as I64] {
 					.Some(v) => .Some(IpMatch[V]{
-						prefix: IpPrefix{ addr: IpAddr.V6(MaskIpv6(v6, bestDepth)); len: bestDepth }
+						prefix: IpPrefix{ addr: IpAddr.V6(MaskIpv6(v6, res.1)); len: res.1 }
 						value: v
 					})
 					.None => .None
@@ -344,9 +823,18 @@ def[V] IpTrie[V] {
 	/// Returns `true` if any stored prefix matches `ip`.
 	@NoGC
 	pub fun Contains(self, ip: IpAddr) -> Bool {
-		match self.Lookup(ip) {
-			.Some(_) => true
-			.None => false
+		match ip {
+			.V4(v4) => {
+				let o = v4.octets
+				LookupV4Val(o[0], o[1], o[2], o[3], self.v4RootVal, self.v4Arena.AsSlice()) != NO_NODE
+			}
+			.V6(v6) => {
+				let o = v6.octets
+				if IsIpv4MappedFast(o) {
+					return LookupV4Val(o[12], o[13], o[14], o[15], self.v4RootVal, self.v4Arena.AsSlice()) != NO_NODE
+				}
+				LookupV6Val(o, self.v6RootVal, self.v6Arena.AsSlice()) != NO_NODE
+			}
 		}
 	}
 

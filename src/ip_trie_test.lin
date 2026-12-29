@@ -516,3 +516,105 @@ fun TestConcurrentSharedTrieLookupRace(t: ^testing.Test) {
 	}
 	t.Assert(allOk, "all 8 concurrent lookup coroutines must pass without races")
 }
+
+@Test
+fun TestStride4AllPrefixLengthsCascadeV4AndV6(t: ^testing.Test) {
+	// 1. Insert all 33 overlapping IPv4 prefix lengths (/0../32) and peel them off /32 -> /0,
+	// exercising all 30 internal Tree-Bitmap slots (remBits = 1, 2, 3, 4) across every stride level.
+	var trie = IpTrie[I64].New()
+	let v4Target = Ipv4Addr.New(192u8, 168u8, 100u8, 77u8)
+	let v4Ip = IpAddr.FromV4Addr(v4Target)
+	var plen: I64 = 0
+	for plen <= 32 {
+		let p = IpPrefix{ addr: IpAddr.V4(MaskIpv4(v4Target, plen as U8)); len: plen as U8 }
+		trie.Insert(p, plen)
+		t.Equal(trie.Lookup(v4Ip), .Some(plen))
+		match trie.LookupLongest(v4Ip) {
+			.Some(m) => {
+				t.Equal(m.value, plen)
+				t.Equal(m.prefix.len, plen as U8)
+				t.Equal(m.prefix, p)
+			}
+			.None => t.Fail("expected LookupLongest hit for v4 plen " + plen.ToString())
+		}
+		plen += 1
+	}
+	t.Equal(trie.Len(), 33)
+
+	// Remove from /32 down to /0 and verify exact fallback to plen - 1 at every step.
+	plen = 32
+	for plen >= 0 {
+		let p = IpPrefix{ addr: IpAddr.V4(MaskIpv4(v4Target, plen as U8)); len: plen as U8 }
+		t.Equal(trie.Remove(p), .Some(plen))
+		if plen > 0 {
+			let prev = plen - 1
+			t.Equal(trie.Lookup(v4Ip), .Some(prev))
+			match trie.LookupLongest(v4Ip) {
+				.Some(m) => {
+					t.Equal(m.value, prev)
+					t.Equal(m.prefix.len, prev as U8)
+				}
+				.None => t.Fail("expected fallback hit for v4 plen " + prev.ToString())
+			}
+		} else {
+			t.Equal(trie.Lookup(v4Ip), .None)
+			t.Assert(!trie.Contains(v4Ip), "empty trie must not match")
+		}
+		plen -= 1
+	}
+	t.Equal(trie.Len(), 0)
+
+	// 2. Insert all 129 overlapping IPv6 prefix lengths (/0../128) and peel them off /128 -> /0.
+	let v6Target = match Ipv6Addr.Parse("2001:db8:abcd:1234:5678:9abc:def0:1357") {
+		.Ok(a) => a
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let v6Ip = IpAddr.FromV6Addr(v6Target)
+	plen = 0
+	for plen <= 128 {
+		let p = IpPrefix{ addr: IpAddr.V6(MaskIpv6(v6Target, plen as U8)); len: plen as U8 }
+		trie.Insert(p, 1000 + plen)
+		t.Equal(trie.Lookup(v6Ip), .Some(1000 + plen))
+		match trie.LookupLongest(v6Ip) {
+			.Some(m) => {
+				t.Equal(m.value, 1000 + plen)
+				t.Equal(m.prefix.len, plen as U8)
+				t.Equal(m.prefix, p)
+			}
+			.None => t.Fail("expected LookupLongest hit for v6 plen " + plen.ToString())
+		}
+		plen += 1
+	}
+	t.Equal(trie.Len(), 129)
+
+	plen = 128
+	for plen >= 0 {
+		let p = IpPrefix{ addr: IpAddr.V6(MaskIpv6(v6Target, plen as U8)); len: plen as U8 }
+		t.Equal(trie.Remove(p), .Some(1000 + plen))
+		if plen > 0 {
+			let prev = plen - 1
+			t.Equal(trie.Lookup(v6Ip), .Some(1000 + prev))
+		} else {
+			t.Equal(trie.Lookup(v6Ip), .None)
+			t.Assert(!trie.Contains(v6Ip), "empty v6 trie must not match")
+		}
+		plen -= 1
+	}
+	t.Equal(trie.Len(), 0)
+
+	// 3. Sibling isolation within the same Stride-4 node: /21, /22, /23, /24 neighbors must not bleed.
+	trie.Insert(MustPrefix(t, "10.0.0.0/21"), 21)
+	trie.Insert(MustPrefix(t, "10.0.4.0/22"), 22)
+	trie.Insert(MustPrefix(t, "10.0.6.0/23"), 23)
+	trie.Insert(MustPrefix(t, "10.0.7.0/24"), 24)
+	t.Equal(trie.Lookup(IpAddr.FromV4(10u8, 0u8, 0u8, 1u8)), .Some(21))
+	t.Equal(trie.Lookup(IpAddr.FromV4(10u8, 0u8, 3u8, 255u8)), .Some(21))
+	t.Equal(trie.Lookup(IpAddr.FromV4(10u8, 0u8, 4u8, 1u8)), .Some(22))
+	t.Equal(trie.Lookup(IpAddr.FromV4(10u8, 0u8, 5u8, 255u8)), .Some(22))
+	t.Equal(trie.Lookup(IpAddr.FromV4(10u8, 0u8, 6u8, 1u8)), .Some(23))
+	t.Equal(trie.Lookup(IpAddr.FromV4(10u8, 0u8, 7u8, 1u8)), .Some(24))
+	t.Equal(trie.Lookup(IpAddr.FromV4(10u8, 0u8, 8u8, 1u8)), .None)
+}

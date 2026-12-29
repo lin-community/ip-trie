@@ -10,14 +10,41 @@ pub struct IpPrefix {
 @NoGC
 pub fun MaskIpv4(addr: Ipv4Addr, prefixLen: U8) -> Ipv4Addr {
 	let bits = prefixLen as I64
-	if bits <= 0 {
-		return Ipv4Addr.New(0u8, 0u8, 0u8, 0u8)
-	}
 	if bits >= 32 {
 		return addr
 	}
-	let mask = 0xFFFFFFFFu32 << ((32 - bits) as U32)
-	Ipv4Addr.FromU32(addr.ToU32() & mask)
+	if bits <= 0 {
+		return Ipv4Addr.New(0u8, 0u8, 0u8, 0u8)
+	}
+	var out = addr.octets
+	if bits == 24 {
+		out[3] = 0u8
+		return Ipv4Addr{ octets: out }
+	}
+	if bits == 16 {
+		out[2] = 0u8
+		out[3] = 0u8
+		return Ipv4Addr{ octets: out }
+	}
+	if bits == 8 {
+		out[1] = 0u8
+		out[2] = 0u8
+		out[3] = 0u8
+		return Ipv4Addr{ octets: out }
+	}
+	let fullBytes = bits >> 3
+	let remBits = bits & 7
+	var idx = fullBytes
+	if remBits > 0 {
+		let mask = (0xFFu32 << ((8 - remBits) as U32)) & 0xFFu32
+		out[idx] = out[idx] & (mask as U8)
+		idx += 1
+	}
+	for idx < 4 {
+		out[idx] = 0u8
+		idx += 1
+	}
+	Ipv4Addr{ octets: out }
 }
 
 /// Clears all host bits beyond `prefixLen` (`0..=128`) in an IPv6 address.
@@ -47,19 +74,19 @@ pub fun MaskIpv6(addr: Ipv6Addr, prefixLen: U8) -> Ipv6Addr {
 }
 
 @NoGC
-fun ParsePrefixLen(s: String, maxBits: I64) -> ?U8 {
-	let n = s.Len()
+fun ParsePrefixLenSlice(bs: Slice[U8], start: I64, end: I64, maxBits: I64) -> ?U8 {
+	let n = end - start
 	if n == 0 || n > 3 {
 		return .None
 	}
 	var val: I64 = 0
-	var i: I64 = 0
-	for i < n {
-		let b = s.ByteAt(i)
+	var i = start
+	for i < end {
+		let b = bs[i]
 		if b < b'0' || b > b'9' {
 			return .None
 		}
-		if i > 0 && val == 0 {
+		if i > start && val == 0 {
 			return .None
 		}
 		val = val * 10 + (b - b'0') as I64
@@ -69,6 +96,23 @@ fun ParsePrefixLen(s: String, maxBits: I64) -> ?U8 {
 		return .None
 	}
 	.Some(val as U8)
+}
+
+@NoGC
+fun FindSingleSlash(bs: Slice[U8]) -> I64 {
+	let n = bs.Len()
+	var slash: I64 = -1
+	var i: I64 = 0
+	for i < n {
+		if bs[i] == b'/' {
+			if slash >= 0 {
+				return -2
+			}
+			slash = i
+		}
+		i += 1
+	}
+	slash
 }
 
 def IpPrefix {
@@ -98,41 +142,33 @@ def IpPrefix {
 
 	/// Parses a CIDR string such as `"10.0.0.0/8"` or `"2001:db8::/32"`, masking host bits.
 	pub fun Parse(s: String) -> IpPrefix ! IpTrieError {
-		let n = s.Len()
+		let bs = s.Bytes()
+		let n = bs.Len()
 		if n == 0 {
 			return .Err(IpTrieError.New(.InvalidCidr, "empty CIDR string"))
 		}
-		var slash: I64 = -1
-		var i: I64 = 0
-		for i < n {
-			if s.ByteAt(i) == b'/' {
-				if slash >= 0 {
-					return .Err(IpTrieError.New(.InvalidCidr, "multiple '/' in CIDR: " + s))
-				}
-				slash = i
-			}
-			i += 1
+		let slash = FindSingleSlash(bs)
+		if slash == -2 {
+			return .Err(IpTrieError.New(.InvalidCidr, "multiple '/' in CIDR: " + s))
 		}
 		if slash <= 0 || slash + 1 >= n {
 			return .Err(IpTrieError.New(.InvalidCidr, "invalid CIDR format: " + s))
 		}
-		let ipPart = s.Slice(0, slash)
-		let lenPart = s.Slice(slash + 1, n)
-		let addr = try IpAddr.Parse(ipPart)
-		match addr {
-			.V4(v4) => {
-				match ParsePrefixLen(lenPart, 32) {
-					.Some(plen) => .Ok(IpPrefix{ addr: IpAddr.V4(MaskIpv4(v4, plen)); len: plen })
-					.None => return .Err(IpTrieError.New(.InvalidPrefixLen, "invalid IPv4 prefix length: " + lenPart))
-				}
-			}
-			.V6(v6) => {
-				match ParsePrefixLen(lenPart, 128) {
-					.Some(plen) => .Ok(IpPrefix{ addr: IpAddr.V6(MaskIpv6(v6, plen)); len: plen })
-					.None => return .Err(IpTrieError.New(.InvalidPrefixLen, "invalid IPv6 prefix length: " + lenPart))
-				}
+		if let .Some(v4Octs) = ParseIpv4OctetsSlice(bs, 0, slash) {
+			let v4 = Ipv4Addr{ octets: v4Octs }
+			return match ParsePrefixLenSlice(bs, slash + 1, n, 32) {
+				.Some(plen) => .Ok(IpPrefix{ addr: IpAddr.V4(MaskIpv4(v4, plen)); len: plen })
+				.None => .Err(IpTrieError.New(.InvalidPrefixLen, "invalid IPv4 prefix length: " + s.Slice(slash + 1, n)))
 			}
 		}
+		if let .Some(v6Octs) = ParseIpv6OctetsSlice(bs, 0, slash) {
+			let v6 = Ipv6Addr{ octets: v6Octs }
+			return match ParsePrefixLenSlice(bs, slash + 1, n, 128) {
+				.Some(plen) => .Ok(IpPrefix{ addr: IpAddr.V6(MaskIpv6(v6, plen)); len: plen })
+				.None => .Err(IpTrieError.New(.InvalidPrefixLen, "invalid IPv6 prefix length: " + s.Slice(slash + 1, n)))
+			}
+		}
+		.Err(IpTrieError.New(.InvalidIp, "invalid IP address: " + s.Slice(0, slash)))
 	}
 
 	@NoGC

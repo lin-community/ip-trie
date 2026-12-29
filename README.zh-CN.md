@@ -8,7 +8,7 @@
 
 ```toml
 [dependencies]
-"lin-community/ip-trie" = "0.1.1"
+"lin-community/ip-trie" = "0.1.3"
 ```
 
 ```bash
@@ -20,8 +20,8 @@ lin fetch
 - 纯 Lin `Ipv4Addr`、`Ipv6Addr`、`IpAddr` 解析与 RFC 5952 规范化格式化
 - IPv4 映射 IPv6 地址（`::ffff:a.b.c.d`）归一化，确保双栈查询行为一致
 - `IpPrefix` CIDR 解析与自动主机位掩码清零
-- `IpTrie[V]` 基于扁平 `List[TrieNode[V]]` Arena 实现，删除节点时回收槽位
-- 纯 IP/CIDR/Trie 辅助函数标注 `@NoGC`，`Lookup`、`LookupLongest` 与 `Contains` 查询路径零堆分配
+- `IpTrie[V]` 基于扁平 Stride-4 Tree-Bitmap SoA Arena 实现（IPv4 最多 8 跳、IPv6 最多 32 跳），删除节点时 O(1) 回收槽位
+- 纯 IP/CIDR/Trie 辅助函数标注 `@NoGC`（`0 unsafe`），`Lookup`、`LookupLongest` 与 `Contains` 查询路径零堆分配
 - 结构化 `IpTrieError` 错误诊断，清晰反馈非法地址与 CIDR 格式
 
 ## 公开 API
@@ -51,6 +51,17 @@ trie.Insert(try IpPrefix.Parse("10.20.30.0/24"), "office")
 let target = try IpAddr.Parse("::ffff:10.20.30.42")
 let hit = trie.Lookup(target) // .Some("office")
 ```
+
+## 性能基准
+
+在 Apple Silicon（`aarch64-macos`，`Lin 0.22.0-rc.1`，`lin bench . --samples 5 --time 200ms`，`0 unsafe`，`0 B / 0 allocs`）实测对比：
+
+| 基准项 | `0.1.2` 基线 | `0.1.3` Stride-4 Tree-Bitmap | 加速比 | Allocs / op |
+| --- | ---: | ---: | ---: | ---: |
+| `BenchLookupIpv6_1024Routes` | `380.2 ns` | `61.1 ns` | **6.22x** | `0` (`0 B`) |
+| `BenchLookupIpv4_1024Routes` | `209.0 ns` | `43.9 ns` | **4.76x** | `0` (`0 B`) |
+| `BenchLookupIpv4Mapped_1024Routes` | `206.5 ns` | `47.8 ns` | **4.32x** | `0` (`0 B`) |
+| `BenchLookupLongestIpv4_1024Routes` | `235.2 ns` | `66.1 ns` | **3.56x** | `0` (`0 B`) |
 
 ## 许可证
 
