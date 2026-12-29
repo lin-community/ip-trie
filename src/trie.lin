@@ -104,7 +104,12 @@ def[V] IpTrie[V] {
 
 	/// Inserts or overwrites `val` for `prefix`. Host bits are masked and
 	/// IPv4-mapped IPv6 prefixes (`::ffff:a.b.c.d/96..=128`) are normalized to IPv4.
+	/// Invalid directly-constructed prefixes (`len > 32` for IPv4 or `len > 128` for IPv6)
+	/// fail closed without mutating the trie.
 	pub fun Insert(var self, prefix: IpPrefix, val: V) {
+		if !prefix.IsValid() {
+			return
+		}
 		let norm = prefix.Normalize()
 		let plen = norm.len as I64
 		match norm.addr {
@@ -147,8 +152,20 @@ def[V] IpTrie[V] {
 		}
 	}
 
+	/// Validated insertion returning `.Err(InvalidPrefixLen)` if `prefix` has an out-of-range length.
+	pub fun TryInsert(var self, prefix: IpPrefix, val: V) -> Unit ! IpTrieError {
+		if !prefix.IsValid() {
+			return .Err(IpTrieError.New(.InvalidPrefixLen, "prefix length out of range: " + prefix.len.ToString()))
+		}
+		self.Insert(prefix, val)
+		.Ok(.())
+	}
+
 	/// Removes the exact entry for `prefix`, returning its previous value if present.
 	pub fun Remove(var self, prefix: IpPrefix) -> ?V {
+		if !prefix.IsValid() {
+			return .None
+		}
 		let norm = prefix.Normalize()
 		let plen = norm.len as I64
 		var path = Array[I32, 129].Zero()
@@ -210,6 +227,7 @@ def[V] IpTrie[V] {
 
 	/// Looks up the value for the longest matching prefix containing `ip`.
 	/// Performs zero heap allocations.
+	@NoGC
 	pub fun Lookup(self, ip: IpAddr) -> ?V {
 		match ip.Normalize() {
 			.V4(v4) => {
@@ -324,6 +342,7 @@ def[V] IpTrie[V] {
 	}
 
 	/// Returns `true` if any stored prefix matches `ip`.
+	@NoGC
 	pub fun Contains(self, ip: IpAddr) -> Bool {
 		match self.Lookup(ip) {
 			.Some(_) => true

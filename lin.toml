@@ -1,7 +1,7 @@
 [package]
 name = "ip-trie"
-version = "0.1.1"
-lin = ">=0.21.3"
+version = "0.1.2"
+lin = ">=0.22.0-rc.1"
 entry = "src"
 description = "Pure-Lin dual-stack IPv4/IPv6 CIDR longest-prefix-match trie backed by a flat arena."
 description_zh = "基于扁平 Arena 的纯 Lin 双栈 IPv4/IPv6 CIDR 最长前缀匹配树。"

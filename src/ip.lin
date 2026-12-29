@@ -380,6 +380,9 @@ def Ipv4Addr {
 	/// Returns the bit at MSB-first position `index` (`0..31`) as `0u8` or `1u8`.
 	@NoGC
 	pub fun BitAt(self, index: I64) -> U8 {
+		if index < 0 || index >= 32 {
+			return 0u8
+		}
 		let byteIdx = index >> 3
 		let bitShift = 7 - (index & 7)
 		(self.octets[byteIdx] >> (bitShift as U8)) & 1u8
@@ -466,6 +469,9 @@ def Ipv6Addr {
 	/// Returns the bit at MSB-first position `index` (`0..127`) as `0u8` or `1u8`.
 	@NoGC
 	pub fun BitAt(self, index: I64) -> U8 {
+		if index < 0 || index >= 128 {
+			return 0u8
+		}
 		let byteIdx = index >> 3
 		let bitShift = 7 - (index & 7)
 		(self.octets[byteIdx] >> (bitShift as U8)) & 1u8

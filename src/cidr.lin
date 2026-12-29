@@ -155,16 +155,26 @@ def IpPrefix {
 		self.addr.IsV6()
 	}
 
-	/// Normalizes IPv4-mapped IPv6 prefixes with length `>= 96` (`::ffff:a.b.c.d/96..=128`)
+	/// Returns `true` if `self.len` is within the valid bit width (`0..=32` for IPv4, `0..=128` for IPv6).
+	@NoGC
+	pub fun IsValid(self) -> Bool {
+		match self.addr {
+			.V4(_) => self.len as I64 <= 32
+			.V6(_) => self.len as I64 <= 128
+		}
+	}
+
+	/// Normalizes IPv4-mapped IPv6 prefixes with length `96..=128` (`::ffff:a.b.c.d/96..=128`)
 	/// to their canonical IPv4 prefix (`a.b.c.d/0..=32`).
 	@NoGC
 	pub fun Normalize(self) -> IpPrefix {
 		match self.addr {
 			.V4(v4) => IpPrefix{ addr: IpAddr.V4(v4); len: self.len }
 			.V6(v6) => {
-				if v6.IsIpv4Mapped() && self.len as I64 >= 96 {
+				let bits = self.len as I64
+				if v6.IsIpv4Mapped() && bits >= 96 && bits <= 128 {
 					let v4 = Ipv4Addr.New(v6.octets[12], v6.octets[13], v6.octets[14], v6.octets[15])
-					let v4Len = (self.len as I64 - 96) as U8
+					let v4Len = (bits - 96) as U8
 					return IpPrefix{ addr: IpAddr.V4(MaskIpv4(v4, v4Len)); len: v4Len }
 				}
 				IpPrefix{ addr: IpAddr.V6(v6); len: self.len }
@@ -175,6 +185,9 @@ def IpPrefix {
 	/// Returns `true` if `ip` falls within this prefix (normalizing IPv4-mapped IPv6 consistently).
 	@NoGC
 	pub fun Contains(self, ip: IpAddr) -> Bool {
+		if !self.IsValid() {
+			return false
+		}
 		let p = self.Normalize()
 		let target = ip.Normalize()
 		match p.addr {
