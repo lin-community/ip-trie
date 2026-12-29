@@ -1,8 +1,19 @@
 # ip-trie
 
-Pure-Lin dual-stack IPv4/IPv6 CIDR longest-prefix-match trie backed by a flat index-based arena. Zero external dependencies, zero FFI, and zero heap allocations on the lookup path.
+English | [简体中文](README.zh-CN.md)
 
-基于扁平索引 Arena 的纯 Lin 双栈 IPv4/IPv6 CIDR 最长前缀匹配树。零外部依赖、零 FFI，查询路径零堆分配。
+Pure-Lin dual-stack IPv4/IPv6 CIDR longest-prefix-match trie backed by a flat index-based arena. Zero external dependencies, zero FFI, and zero heap allocations on the lookup path. Requires Lin `>=0.22.0`.
+
+## Installation
+
+```toml
+[dependencies]
+"lin-community/ip-trie" = "0.1.1"
+```
+
+```bash
+lin fetch
+```
 
 ## Features
 
@@ -10,7 +21,7 @@ Pure-Lin dual-stack IPv4/IPv6 CIDR longest-prefix-match trie backed by a flat in
 - IPv4-mapped IPv6 (`::ffff:a.b.c.d`) normalization for consistent dual-stack lookups
 - `IpPrefix` CIDR parsing with automatic host-bit masking
 - `IpTrie[V]` backed by flat `List[TrieNode[V]]` arenas with slot recycling on removal
-- Zero heap allocation on `Lookup`, `LookupLongest`, and `Contains`
+- `@NoGC` pure IP/CIDR/trie helpers and zero heap allocation on `Lookup`, `LookupLongest`, and `Contains`
 - Structured `IpTrieError` diagnostics for malformed addresses and CIDRs
 
 ## Public API
