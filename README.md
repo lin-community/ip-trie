@@ -8,7 +8,7 @@ Pure-Lin dual-stack IPv4/IPv6 CIDR longest-prefix-match trie backed by a flat in
 
 ```toml
 [dependencies]
-"lin-community/ip-trie" = "0.1.3"
+"lin-community/ip-trie" = "0.1.5"
 ```
 
 ```bash
@@ -54,14 +54,14 @@ let hit = trie.Lookup(target) // .Some("office")
 
 ## Performance
 
-Measured on Apple Silicon (`aarch64-macos`, `Lin 0.22.0-rc.1`, `lin bench . --samples 5 --time 200ms`, `0 unsafe`, `0 B / 0 allocs`):
+Measured on Apple Silicon (`aarch64-macos`, `Lin 0.22.0`, `lin bench --opt speed --time 100ms --samples 3 .`, `0 unsafe`, `0 B / 0 allocs`):
 
-| Benchmark | `0.1.2` Baseline | `0.1.3` Stride-4 Tree-Bitmap | Speedup | Allocs / op |
+| Benchmark | `0.1.2` Baseline | `0.1.5` Stride-4 Tree-Bitmap | Speedup | Allocs / op |
 | --- | ---: | ---: | ---: | ---: |
-| `BenchLookupIpv6_1024Routes` | `380.2 ns` | `61.1 ns` | **6.22x** | `0` (`0 B`) |
-| `BenchLookupIpv4_1024Routes` | `209.0 ns` | `43.9 ns` | **4.76x** | `0` (`0 B`) |
-| `BenchLookupIpv4Mapped_1024Routes` | `206.5 ns` | `47.8 ns` | **4.32x** | `0` (`0 B`) |
-| `BenchLookupLongestIpv4_1024Routes` | `235.2 ns` | `66.1 ns` | **3.56x** | `0` (`0 B`) |
+| `BenchLookupIpv6_1024Routes` | `380.2 ns` | `59.0 ns` | **6.44x** | `0` (`0 B`) |
+| `BenchLookupIpv4_1024Routes` | `209.0 ns` | `44.5 ns` | **4.70x** | `0` (`0 B`) |
+| `BenchLookupIpv4Mapped_1024Routes` | `206.5 ns` | `47.2 ns` | **4.38x** | `0` (`0 B`) |
+| `BenchLookupLongestIpv4_1024Routes` | `235.2 ns` | `70.7 ns` | **3.33x** | `0` (`0 B`) |
 
 ## License
 

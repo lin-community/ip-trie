@@ -1,0 +1,446 @@
+// Flat Stride-4 Tree-Bitmap SoA arena constants, allocation/pruning helpers, and zero-alloc lookup kernels.
+
+//! Dual-stack CIDR longest-prefix-match Stride-4 Tree-Bitmap trie backed by compact flat SoA arenas.
+//!
+//! Lookup paths (`Lookup`, `LookupLongest`, `Contains`) perform zero heap allocations
+//! and zero struct copies: each Stride-4 node is stored as 48 `I32` words in a single
+//! contiguous `List[I32]` arena (`children[0..15]`, `prefixMask`, `childCount`, `valIdx[0..29]`),
+//! requiring at most 8 nibble hops for IPv4 and 32 for IPv6 while avoiding leaf-node allocation
+//! for `/24`, `/32`, `/48`, `/64`, and `/128` prefixes.
+
+const NO_NODE: I32 = -1i32
+const NODE_STRIDE: I64 = 48
+const OFF_MASK: I64 = 16
+const OFF_CHILDCNT: I64 = 17
+const OFF_VALS: I64 = 18
+
+const EMPTY_NODE_48: Slice[I32] = [
+	-1i32, -1i32, -1i32, -1i32, -1i32, -1i32, -1i32, -1i32, -1i32, -1i32, -1i32, -1i32, -1i32,
+	-1i32, -1i32, -1i32, 0i32, 0i32, -1i32, -1i32, -1i32, -1i32, -1i32, -1i32, -1i32, -1i32, -1i32,
+	-1i32, -1i32, -1i32, -1i32, -1i32, -1i32, -1i32, -1i32, -1i32, -1i32, -1i32, -1i32, -1i32,
+	-1i32, -1i32, -1i32, -1i32, -1i32, -1i32, -1i32, -1i32,
+]
+
+fun AllocV4Node(var arena: List[I32], var nodes: List[U32], var free: List[I32]) -> I32 {
+	if free.Len() > 0 {
+		let idx = free[free.Len() - 1]
+		_ = free.Pop()
+		let base = idx as I64 * NODE_STRIDE
+		arena[base + OFF_MASK] = 0i32
+		arena[base + OFF_CHILDCNT] = 0i32
+		nodes[idx as I64] = 0u32
+		return idx
+	}
+	let idx = nodes.Len() as I32
+	nodes.Push(0u32)
+	arena.AppendSlice(EMPTY_NODE_48)
+	idx
+}
+
+fun AllocV6Node(var arena: List[I32], aux: ^TrieAux) -> I32 {
+	if (*aux).v6Free.Len() > 0 {
+		let idx = (*aux).v6Free[(*aux).v6Free.Len() - 1]
+		_ = (*aux).v6Free.Pop()
+		let base = idx as I64 * NODE_STRIDE
+		arena[base + OFF_MASK] = 0i32
+		arena[base + OFF_CHILDCNT] = 0i32
+		return idx
+	}
+	let idx = (*aux).v6NodeCount
+	(*aux).v6NodeCount = idx + 1i32
+	arena.AppendSlice(EMPTY_NODE_48)
+	idx
+}
+
+fun AllocValueSlot[V](var values: List[?V], var valFree: List[I32], val: V) -> I32 {
+	if valFree.Len() > 0 {
+		let idx = valFree[valFree.Len() - 1]
+		_ = valFree.Pop()
+		values[idx as I64] = .Some(val)
+		return idx
+	}
+	let idx = values.Len() as I32
+	values.Push(.Some(val))
+	idx
+}
+
+fun PruneArenaBranch(
+	var arena: List[I32],
+	var free: List[I32],
+	path: Array[I32, 33],
+	nibs: Array[I64, 32],
+	steps: I64,
+) {
+	var d = steps
+	for d > 0 {
+		let nodeIdx = path[d] as I64
+		let base = nodeIdx * NODE_STRIDE
+		if arena[base + OFF_MASK] != 0i32 || arena[base + OFF_CHILDCNT] != 0i32 {
+			break
+		}
+		let parentBase = path[d - 1] as I64 * NODE_STRIDE
+		arena[parentBase + nibs[d - 1]] = NO_NODE
+		arena[parentBase + OFF_CHILDCNT] = arena[parentBase + OFF_CHILDCNT] - 1i32
+		free.Push(path[d])
+		d -= 1
+	}
+}
+
+@NoGC
+fun StrideSlot(nib: I64, remBits: I64) -> I64 {
+	(1 << remBits) - 2 + (nib >> (4 - remBits))
+}
+
+@NoGC
+fun IsIpv4MappedFast(o: Array[U8, 16]) -> Bool {
+	o[10] == 0xFFu8 && o[11] == 0xFFu8 && o[0] == 0u8 && o[1] == 0u8 && o[2] == 0u8 &&
+		o[3] == 0u8 && o[4] == 0u8 && o[5] == 0u8 && o[6] == 0u8 && o[7] == 0u8 && o[8] == 0u8 &&
+		o[9] == 0u8
+}
+
+@NoGC
+fun MatchNodeVal(arena: Slice[I32], base: I64, pm: U32, nib: I64, curBest: I32) -> I32 {
+	let s4 = 14 + nib
+	if (pm & (1u32 << (s4 as U32))) != 0u32 {
+		return arena[base + OFF_VALS + s4]
+	}
+	let s3 = 6 + (nib >> 1)
+	if (pm & (1u32 << (s3 as U32))) != 0u32 {
+		return arena[base + OFF_VALS + s3]
+	}
+	let s2 = 2 + (nib >> 2)
+	if (pm & (1u32 << (s2 as U32))) != 0u32 {
+		return arena[base + OFF_VALS + s2]
+	}
+	let s1 = nib >> 3
+	if (pm & (1u32 << (s1 as U32))) != 0u32 {
+		return arena[base + OFF_VALS + s1]
+	}
+	curBest
+}
+
+@NoGC
+fun MatchNodeLongest(
+	arena: Slice[I32],
+	base: I64,
+	pm: U32,
+	nib: I64,
+	d: I64,
+	curBest: I32,
+	curDepth: U8,
+) -> struct(I32, U8) {
+	let s4 = 14 + nib
+	if (pm & (1u32 << (s4 as U32))) != 0u32 {
+		return .(arena[base + OFF_VALS + s4], (d + 4) as U8)
+	}
+	let s3 = 6 + (nib >> 1)
+	if (pm & (1u32 << (s3 as U32))) != 0u32 {
+		return .(arena[base + OFF_VALS + s3], (d + 3) as U8)
+	}
+	let s2 = 2 + (nib >> 2)
+	if (pm & (1u32 << (s2 as U32))) != 0u32 {
+		return .(arena[base + OFF_VALS + s2], (d + 2) as U8)
+	}
+	let s1 = nib >> 3
+	if (pm & (1u32 << (s1 as U32))) != 0u32 {
+		return .(arena[base + OFF_VALS + s1], (d + 1) as U8)
+	}
+	.(curBest, curDepth)
+}
+
+@NoGC
+fun LookupV4Val(o0: U8, o1: U8, o2: U8, o3: U8, rootVal: I32, arena: Slice[I32]) -> I32 {
+	var bestVal = rootVal
+	var base: I64 = 0
+
+	// Byte 0
+	let n0 = (o0 >> 4u8) as I64
+	var pm = arena[base + OFF_MASK] as U32
+	if pm != 0u32 {
+		bestVal = MatchNodeVal(arena, base, pm, n0, bestVal)
+	}
+	var next = arena[base + n0]
+	if next == NO_NODE {
+		return bestVal
+	}
+	base = next as I64 * NODE_STRIDE
+
+	let n1 = (o0 & 15u8) as I64
+	pm = arena[base + OFF_MASK] as U32
+	if pm != 0u32 {
+		bestVal = MatchNodeVal(arena, base, pm, n1, bestVal)
+	}
+	next = arena[base + n1]
+	if next == NO_NODE {
+		return bestVal
+	}
+	base = next as I64 * NODE_STRIDE
+
+	// Byte 1
+	let n2 = (o1 >> 4u8) as I64
+	pm = arena[base + OFF_MASK] as U32
+	if pm != 0u32 {
+		bestVal = MatchNodeVal(arena, base, pm, n2, bestVal)
+	}
+	next = arena[base + n2]
+	if next == NO_NODE {
+		return bestVal
+	}
+	base = next as I64 * NODE_STRIDE
+
+	let n3 = (o1 & 15u8) as I64
+	pm = arena[base + OFF_MASK] as U32
+	if pm != 0u32 {
+		bestVal = MatchNodeVal(arena, base, pm, n3, bestVal)
+	}
+	next = arena[base + n3]
+	if next == NO_NODE {
+		return bestVal
+	}
+	base = next as I64 * NODE_STRIDE
+
+	// Byte 2
+	let n4 = (o2 >> 4u8) as I64
+	pm = arena[base + OFF_MASK] as U32
+	if pm != 0u32 {
+		bestVal = MatchNodeVal(arena, base, pm, n4, bestVal)
+	}
+	next = arena[base + n4]
+	if next == NO_NODE {
+		return bestVal
+	}
+	base = next as I64 * NODE_STRIDE
+
+	let n5 = (o2 & 15u8) as I64
+	pm = arena[base + OFF_MASK] as U32
+	if pm != 0u32 {
+		bestVal = MatchNodeVal(arena, base, pm, n5, bestVal)
+	}
+	next = arena[base + n5]
+	if next == NO_NODE {
+		return bestVal
+	}
+	base = next as I64 * NODE_STRIDE
+
+	// Byte 3
+	let n6 = (o3 >> 4u8) as I64
+	pm = arena[base + OFF_MASK] as U32
+	if pm != 0u32 {
+		bestVal = MatchNodeVal(arena, base, pm, n6, bestVal)
+	}
+	next = arena[base + n6]
+	if next == NO_NODE {
+		return bestVal
+	}
+	base = next as I64 * NODE_STRIDE
+
+	let n7 = (o3 & 15u8) as I64
+	pm = arena[base + OFF_MASK] as U32
+	if pm != 0u32 {
+		bestVal = MatchNodeVal(arena, base, pm, n7, bestVal)
+	}
+	bestVal
+}
+
+@NoGC
+fun LookupV4LongestCore(o0: U8, o1: U8, o2: U8, o3: U8, rootVal: I32, arena: Slice[I32]) -> struct(I32, U8) {
+	var bestVal = rootVal
+	var bestDepth: U8 = 0u8
+	var base: I64 = 0
+
+	// Byte 0
+	let n0 = (o0 >> 4u8) as I64
+	var pm = arena[base + OFF_MASK] as U32
+	if pm != 0u32 {
+		let m = MatchNodeLongest(arena, base, pm, n0, 0, bestVal, bestDepth)
+		bestVal = m.0
+		bestDepth = m.1
+	}
+	var next = arena[base + n0]
+	if next == NO_NODE {
+		return .(bestVal, bestDepth)
+	}
+	base = next as I64 * NODE_STRIDE
+
+	let n1 = (o0 & 15u8) as I64
+	pm = arena[base + OFF_MASK] as U32
+	if pm != 0u32 {
+		let m = MatchNodeLongest(arena, base, pm, n1, 4, bestVal, bestDepth)
+		bestVal = m.0
+		bestDepth = m.1
+	}
+	next = arena[base + n1]
+	if next == NO_NODE {
+		return .(bestVal, bestDepth)
+	}
+	base = next as I64 * NODE_STRIDE
+
+	// Byte 1
+	let n2 = (o1 >> 4u8) as I64
+	pm = arena[base + OFF_MASK] as U32
+	if pm != 0u32 {
+		let m = MatchNodeLongest(arena, base, pm, n2, 8, bestVal, bestDepth)
+		bestVal = m.0
+		bestDepth = m.1
+	}
+	next = arena[base + n2]
+	if next == NO_NODE {
+		return .(bestVal, bestDepth)
+	}
+	base = next as I64 * NODE_STRIDE
+
+	let n3 = (o1 & 15u8) as I64
+	pm = arena[base + OFF_MASK] as U32
+	if pm != 0u32 {
+		let m = MatchNodeLongest(arena, base, pm, n3, 12, bestVal, bestDepth)
+		bestVal = m.0
+		bestDepth = m.1
+	}
+	next = arena[base + n3]
+	if next == NO_NODE {
+		return .(bestVal, bestDepth)
+	}
+	base = next as I64 * NODE_STRIDE
+
+	// Byte 2
+	let n4 = (o2 >> 4u8) as I64
+	pm = arena[base + OFF_MASK] as U32
+	if pm != 0u32 {
+		let m = MatchNodeLongest(arena, base, pm, n4, 16, bestVal, bestDepth)
+		bestVal = m.0
+		bestDepth = m.1
+	}
+	next = arena[base + n4]
+	if next == NO_NODE {
+		return .(bestVal, bestDepth)
+	}
+	base = next as I64 * NODE_STRIDE
+
+	let n5 = (o2 & 15u8) as I64
+	pm = arena[base + OFF_MASK] as U32
+	if pm != 0u32 {
+		let m = MatchNodeLongest(arena, base, pm, n5, 20, bestVal, bestDepth)
+		bestVal = m.0
+		bestDepth = m.1
+	}
+	next = arena[base + n5]
+	if next == NO_NODE {
+		return .(bestVal, bestDepth)
+	}
+	base = next as I64 * NODE_STRIDE
+
+	// Byte 3
+	let n6 = (o3 >> 4u8) as I64
+	pm = arena[base + OFF_MASK] as U32
+	if pm != 0u32 {
+		let m = MatchNodeLongest(arena, base, pm, n6, 24, bestVal, bestDepth)
+		bestVal = m.0
+		bestDepth = m.1
+	}
+	next = arena[base + n6]
+	if next == NO_NODE {
+		return .(bestVal, bestDepth)
+	}
+	base = next as I64 * NODE_STRIDE
+
+	let n7 = (o3 & 15u8) as I64
+	pm = arena[base + OFF_MASK] as U32
+	if pm != 0u32 {
+		let m = MatchNodeLongest(arena, base, pm, n7, 28, bestVal, bestDepth)
+		bestVal = m.0
+		bestDepth = m.1
+	}
+	.(bestVal, bestDepth)
+}
+
+@NoGC
+fun LookupV6Val(o: Array[U8, 16], rootVal: I32, arena: Slice[I32]) -> I32 {
+	var bestVal = rootVal
+	var base: I64 = 0
+	var bi: I64 = 0
+	for bi < 16 {
+		let byteVal = o[bi]
+		let hi = (byteVal >> 4u8) as I64
+		var pm = arena[base + OFF_MASK] as U32
+		if pm != 0u32 {
+			bestVal = MatchNodeVal(arena, base, pm, hi, bestVal)
+		}
+		var next = arena[base + hi]
+		if next == NO_NODE {
+			return bestVal
+		}
+		base = next as I64 * NODE_STRIDE
+
+		let lo = (byteVal & 15u8) as I64
+		pm = arena[base + OFF_MASK] as U32
+		if pm != 0u32 {
+			bestVal = MatchNodeVal(arena, base, pm, lo, bestVal)
+		}
+		next = arena[base + lo]
+		if next == NO_NODE {
+			return bestVal
+		}
+		base = next as I64 * NODE_STRIDE
+		bi += 1
+	}
+	bestVal
+}
+
+@NoGC
+fun LookupV6LongestCore(o: Array[U8, 16], rootVal: I32, arena: Slice[I32]) -> struct(I32, U8) {
+	var bestVal = rootVal
+	var bestDepth: U8 = 0u8
+	var base: I64 = 0
+	var bi: I64 = 0
+	for bi < 16 {
+		let byteVal = o[bi]
+		let d0 = bi << 3
+		let hi = (byteVal >> 4u8) as I64
+		var pm = arena[base + OFF_MASK] as U32
+		if pm != 0u32 {
+			let m = MatchNodeLongest(arena, base, pm, hi, d0, bestVal, bestDepth)
+			bestVal = m.0
+			bestDepth = m.1
+		}
+		var next = arena[base + hi]
+		if next == NO_NODE {
+			return .(bestVal, bestDepth)
+		}
+		base = next as I64 * NODE_STRIDE
+
+		let lo = (byteVal & 15u8) as I64
+		pm = arena[base + OFF_MASK] as U32
+		if pm != 0u32 {
+			let m = MatchNodeLongest(arena, base, pm, lo, d0 + 4, bestVal, bestDepth)
+			bestVal = m.0
+			bestDepth = m.1
+		}
+		next = arena[base + lo]
+		if next == NO_NODE {
+			return .(bestVal, bestDepth)
+		}
+		base = next as I64 * NODE_STRIDE
+		bi += 1
+	}
+	.(bestVal, bestDepth)
+}
+
+@NoGC
+fun NibbleAtV4(o: Array[U8, 4], step: I64) -> I64 {
+	let b = o[step >> 1]
+	if (step & 1) == 0 {
+		(b >> 4u8) as I64
+	} else {
+		(b & 15u8) as I64
+	}
+}
+
+@NoGC
+fun NibbleAtV6(o: Array[U8, 16], step: I64) -> I64 {
+	let b = o[step >> 1]
+	if (step & 1) == 0 {
+		(b >> 4u8) as I64
+	} else {
+		(b & 15u8) as I64
+	}
+}
